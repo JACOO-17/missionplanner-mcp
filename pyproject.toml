@@ -43,4 +43,4 @@ requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "docs", "README.md", "README.en.md", "VALIDATION.md", "THIRD_PARTY.md", "LICENSE"]
+include = ["src", "tests", "docs", "README.md", "README.en.md", "README.zh-CN.md", "VALIDATION.md", "THIRD_PARTY.md", "LICENSE"]
