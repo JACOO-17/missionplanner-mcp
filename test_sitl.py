@@ -1,0 +1,241 @@
+"""End-to-end against real ArduRover firmware running as SITL (Mission Planner's simulator binary).
+
+Skipped when ArduRover.exe is not found. Set MPMCP_SITL_EXE to point at it.
+Runs for a minute or two: it arms a simulated motorboat, drives a mission, downloads and plots the log,
+then reboots the autopilot and checks the session reconnects.
+"""
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+
+def documents():
+    """The real Documents folder, which users often move off C:."""
+    try:
+        import winreg
+        key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as handle:
+            return Path(os.path.expandvars(winreg.QueryValueEx(handle, "Personal")[0]))
+    except (ImportError, OSError):
+        return Path.home() / "Documents"
+
+
+def find_sitl():
+    # Mission Planner downloads the simulator here the first time you use its Simulation tab.
+    candidates = [os.environ.get("MPMCP_SITL_EXE", ""),
+                  documents() / "Mission Planner" / "sitl" / "ArduRover.exe",
+                  Path.home() / "Documents" / "Mission Planner" / "sitl" / "ArduRover.exe"]
+    return next((Path(c) for c in candidates if c and Path(c).is_file()), None)
+
+
+SITL = find_sitl()
+HOME = (-35.363261, 149.165230)  # ArduPilot's usual SITL location (CMAC, Canberra)
+
+
+@unittest.skipUnless(SITL, "ArduRover SITL not found; set MPMCP_SITL_EXE")
+class SitlTests(unittest.TestCase):
+    def test_full_ground_station_workflow(self):
+        work = Path(tempfile.mkdtemp(prefix="mpmcp-sitl-"))
+        sim = subprocess.Popen([str(SITL), "--model", "motorboat", "--speedup", "1", "-w", "-I", "1",
+                                "--home", f"{HOME[0]},{HOME[1]},20,0",
+                                "--serial0", "udpclient:127.0.0.1:14598"],
+                               cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            time.sleep(3)
+            asyncio.run(self.exercise(work))
+        finally:
+            # A reboot re-execs the cygwin SITL as a child process; kill the whole tree.
+            subprocess.run(["taskkill", "/PID", str(sim.pid), "/T", "/F"], capture_output=True, check=False)
+            sim.wait(10)
+            time.sleep(1)
+            shutil.rmtree(work, ignore_errors=True)
+
+    async def exercise(self, work):
+        env = {**os.environ, "MPMCP_DATA_DIR": str(work / "data")}
+        spec = StdioServerParameters(command=sys.executable, args=[str(Path(__file__).with_name("server.py"))], env=env)
+        async with stdio_client(spec) as pipes, ClientSession(*pipes) as client:
+            await client.initialize()
+
+            async def call(name, args=None, ok=True):
+                out = await client.call_tool(name, args or {})
+                if ok:
+                    self.assertFalse(out.isError, f"{name}: {out.content}")
+                texts = [c.text for c in out.content if c.type == "text"]
+                images = [c for c in out.content if c.type == "image"]
+                structured = out.structuredContent or {}
+                if list(structured) == ["result"]:
+                    data = structured["result"]
+                else:
+                    data = json.loads(texts[-1]) if texts and texts[-1][:1] in "[{" else (texts[-1] if texts else None)
+                return (data, images) if images else data
+
+            async def until(check, seconds, step=1.0):
+                end = time.monotonic() + seconds
+                while time.monotonic() < end:
+                    value = await check()
+                    if value:
+                        return value
+                    await asyncio.sleep(step)
+                self.fail(f"condition not reached in {seconds}s")
+
+            start = await call("start_live", {"port": "tcp:127.0.0.1:5772"})
+            self.assertTrue(start["online"], start)
+
+            # ---- parameters ----
+            table = await until(lambda: self._complete(call), 90)
+            self.assertGreater(table["expected"], 500)
+            info = await call("describe_parameters", {"names": ["FRAME_CLASS", "CRUISE_SPEED"]})
+            frame = info["parameters"][0]
+            self.assertEqual(frame["values"]["2"], "Boat")
+            self.assertEqual(frame["current"], 2)
+            self.assertEqual(info["parameters"][1]["units"], "m/s")
+            batch = await call("set_parameters", {"values": {"CRUISE_SPEED": 3, "WP_RADIUS": 2.5, "LOG_FILE_DSRMROT": 1}})
+            self.assertTrue(batch["verified_all"], batch)
+            warn = await call("set_parameter", {"name": "CRUISE_SPEED", "value": 150})
+            self.assertIn("warnings", warn)  # outside documented 0..100; firmware decides
+            int8 = await client.call_tool("set_parameter", {"name": "CRUISE_THROTTLE", "value": 150})
+            self.assertTrue(int8.isError)  # int8 on the wire, refused before sending
+            await call("set_parameter", {"name": "CRUISE_SPEED", "value": 3})
+            saved = await call("save_parameter_file")
+            self.assertEqual(saved["count"], table["expected"])
+            same = await call("compare_parameter_file", {"path": saved["path"]})
+            self.assertEqual(same["changed"], [])
+            edited = work / "edited.param"
+            edited.write_text(Path(saved["path"]).read_text().replace("CRUISE_SPEED,3\n", "CRUISE_SPEED,4.2\n"))
+            preview = await call("apply_parameter_file", {"path": str(edited)})
+            self.assertEqual((preview["applied"], preview["to_change"]), (False, 1))
+            applied = await call("apply_parameter_file", {"path": str(edited), "apply": True})
+            self.assertTrue(applied["verified_all"], applied)
+            self.assertTrue(Path(applied["backup"]).is_file())
+            self.assertAlmostEqual((await call("read_parameter", {"name": "CRUISE_SPEED"}))["value"], 4.2, 5)
+
+            # ---- missions, fence, rally ----
+            plan = [{"command": "WAYPOINT", "lat": HOME[0] + 0.0003, "lon": HOME[1]},
+                    {"command": "DO_CHANGE_SPEED", "param2": 3},
+                    {"command": "WAYPOINT", "lat": HOME[0] + 0.0003, "lon": HOME[1] + 0.0004},
+                    {"command": "WAYPOINT", "lat": HOME[0], "lon": HOME[1] + 0.0004},
+                    {"command": "RETURN_TO_LAUNCH"}]
+            up = await call("upload_mission", {"items": plan})
+            self.assertTrue(up["verified"], up)
+            self.assertEqual(up["count"], 6)
+            # Three ~35 m legs, plus the Home leg once the boat has a fix; never a leg from 0,0.
+            self.assertTrue(60 < up["route"]["total_m"] < 150, up["route"])
+            wp_file = work / "plan.waypoints"
+            down = await call("download_mission", {"save_path": str(wp_file)})
+            self.assertEqual([i["command"] for i in down["items"][1:]],
+                             ["NAV_WAYPOINT", "DO_CHANGE_SPEED", "NAV_WAYPOINT", "NAV_WAYPOINT", "NAV_RETURN_TO_LAUNCH"])
+            self.assertTrue((await call("upload_mission", {"path": str(wp_file)}))["verified"])
+            fence = [{"command": "FENCE_POLYGON_VERTEX_INCLUSION", "lat": HOME[0] + dy, "lon": HOME[1] + dx}
+                     for dy, dx in ((-.001, -.001), (.001, -.001), (.001, .001), (-.001, .001))]
+            fence_up = await call("upload_mission", {"items": fence, "mission_type": "fence"})
+            self.assertTrue(fence_up["verified"], fence_up)
+            self.assertEqual([i["param1"] for i in fence_up["items"]], [4, 4, 4, 4])
+            rally = await call("upload_mission", {"items": [{"command": "RALLY_POINT", "lat": HOME[0], "lon": HOME[1] - .0002}],
+                                                  "mission_type": "rally"})
+            self.assertTrue(rally["verified"], rally)
+            await call("clear_mission", {"mission_type": "fence"})
+            self.assertEqual((await call("download_mission", {"mission_type": "fence"}))["count"], 0)
+
+            # ---- modes, arming and a real mission run ----
+            self.assertTrue((await call("set_mode", {"mode": "HOLD"}))["confirmed_by_heartbeat"])
+            bad = await client.call_tool("set_mode", {"mode": "ALT_HOLD"})
+            self.assertTrue(bad.isError)
+
+            async def positioned():  # 3D fix and EKF absolute horizontal position
+                s = (await call("get_live_state"))["summary"]
+                return s.get("gps", {}).get("fix_type", 0) >= 3 and s.get("ekf_flags", 0) & 16
+            await until(positioned, 120, 2)
+
+            async def armed():
+                result = await call("arm_disarm", {"arm": True})
+                return result if result["armed"] else None
+            await until(armed, 60, 3)
+
+            async def auto():
+                result = await call("set_mode", {"mode": "AUTO"})
+                return result if result["confirmed_by_heartbeat"] else None
+            await until(auto, 30, 2)
+
+            async def moving():
+                state = await call("get_live_state")
+                s = state["summary"]
+                return s if s.get("mission_current_seq", 0) >= 3 and s.get("groundspeed_ms", 0) > 0.5 else None
+            summary = await until(moving, 90)
+            self.assertEqual(summary["mode"], "AUTO")
+            self.assertGreater(summary["gps"]["satellites"], 5)
+            jump = await call("set_current_waypoint", {"seq": 4})
+            self.assertTrue(jump["confirmed"], jump)
+            refused = await client.call_tool("set_parameter", {"name": "CRUISE_SPEED", "value": 2})
+            self.assertTrue(refused.isError)  # never write parameters while armed
+            await call("set_mode", {"mode": "HOLD"})
+            self.assertFalse((await call("arm_disarm", {"arm": False}))["armed"])
+            events = await call("get_live_messages")
+            self.assertTrue(any("Mission" in e["text"] or "航点" in e["text"] for e in events["events"]), events)
+            ack = await call("send_command", {"command": "DO_SET_SERVO", "params": [5, 1500]})
+            self.assertEqual(ack["ack"], "ACCEPTED")
+
+            # ---- onboard logs over the live link, then analysis ----
+            await asyncio.sleep(3)
+            listing = await call("list_board_logs")
+            self.assertEqual(listing["folder"], "logs")
+            newest = max(listing["logs"], key=lambda log: int(log["filename"].split(".")[0]))
+            result = {"complete": False}
+            for _ in range(20):  # ArduPilot keeps writing for a while after disarm; the tool must say so
+                out = await client.call_tool("download_board_log", {"filename": newest["filename"], "seconds": 25})
+                text = out.content[0].text
+                if out.isError:
+                    self.assertIn("仍在记录", text)
+                    await asyncio.sleep(5)
+                    continue
+                result = json.loads(text)
+                if result["complete"]:
+                    break
+            self.assertTrue(result["complete"], result)
+            self.assertGreater(result["rate_kib_s"], 20)  # burst mode, not one block per round trip
+            local = await call("list_local_logs")
+            self.assertEqual(local[0]["path"], result["path"])
+            overview = await call("log_overview", {"path": result["path"]})
+            self.assertIn("AUTO", [m["mode"] for m in overview["mode_changes"]])
+            self.assertIn("ARMED_AT_LOG_START", [e["event"] for e in overview["events"]])
+            self.assertGreater(overview["gps"]["distance_m"], 20)
+            self.assertIn("Spd", overview["message_types"]["GPS"]["fields"])
+            series = await call("log_series", {"path": result["path"], "fields": ["GPS.Spd", "BAT.Volt"], "max_points": 20})
+            self.assertGreater(series["GPS.Spd"]["max"], 0.5)
+            self.assertEqual(series["GPS.Spd"]["units"], "m/s")
+            self.assertLessEqual(len(series["GPS.Spd"]["points"]), 21)
+            logged = await call("log_parameters", {"path": result["path"], "search": "WP_RADIUS"})
+            self.assertAlmostEqual(logged["parameters"]["WP_RADIUS"], 2.5, 5)
+            stats, images = await call("plot_log", {"path": result["path"], "fields": ["GPS.Spd", "BAT.Volt", "BAT.Curr"]})
+            self.assertEqual(images[0].mimeType, "image/png")
+            self.assertTrue(Path(stats["path"]).is_file())
+            track, images = await call("plot_log_track", {"path": result["path"]})
+            self.assertGreater(track["gps_points"], 10)
+            searched = await call("describe_parameters", {"search": "WP_RAD"})
+            self.assertEqual([p["name"] for p in searched["parameters"]], ["WP_RADIUS"])
+
+            # ---- reboot: the TCP link drops, reconnects, and the parameter table resyncs ----
+            self.assertEqual((await call("reboot_autopilot"))["ack"], "ACCEPTED")
+            await asyncio.sleep(6)
+            again = await until(lambda: self._complete(call), 90)
+            self.assertTrue(again["online"])
+            self.assertAlmostEqual((await call("read_parameter", {"name": "WP_RADIUS"}))["value"], 2.5, 5)
+            self.assertTrue((await call("stop_live"))["stopped"])
+
+    @staticmethod
+    async def _complete(call):
+        table = await call("list_parameters", {"limit": 1})
+        return table if table["complete"] else None
+
+
+if __name__ == "__main__":
+    unittest.main()

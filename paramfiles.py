@@ -1,0 +1,147 @@
+"""Parameter files (Mission Planner .param / MAVProxy .parm) and Mission Planner parameter metadata."""
+import math
+import os
+import re
+import struct
+import xml.etree.ElementTree as ET
+from functools import lru_cache
+from pathlib import Path
+
+NAME = re.compile(r"[A-Z0-9_]{1,16}")
+# Values that describe this particular board or its history; copying them between boards is wrong.
+VOLATILE = re.compile(r"^(FORMAT_VERSION|SYSID_SW_MREV|SYS_NUM_RESETS|STAT_.*|MIS_TOTAL|CMD_TOTAL|"
+                      r"FENCE_TOTAL|RALLY_TOTAL|GND_ABS_PRESS.*|GND_TEMP|LOG_LASTFILE|ARSPD_OFFSET|"
+                      r"BARO\d?_GND_PRESS|.*_DEVID.*|INS_(ACC|GYR)\d?_ID|COMPASS_PRIO\d_ID|SCR_HEAP_SIZE)$")
+META_DIRS = [Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Mission Planner"]
+
+
+def float32(value):
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def format_value(value):
+    """Shortest decimal text that survives a float32 round trip, like Mission Planner writes."""
+    if not math.isfinite(value):
+        raise ValueError("参数值必须是有限数。")
+    if float(value).is_integer():
+        return str(int(value))
+    target = float32(value)
+    for digits in range(1, 10):
+        text = f"{target:.{digits}g}"
+        if float32(float(text)) == target:
+            return text
+    return repr(target)
+
+
+def read_param_file(path: Path):
+    """Accept NAME,VALUE / NAME VALUE / NAME<TAB>VALUE lines, # comments and blank lines."""
+    values, problems = {}, []
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = re.split(r"[,\s]+", line)
+        if len(parts) < 2 or not NAME.fullmatch(parts[0].upper()):
+            problems.append(f"第 {number} 行无法识别：{line[:60]}")
+            continue
+        try:
+            value = float(parts[1])
+        except ValueError:
+            problems.append(f"第 {number} 行数值无效：{line[:60]}")
+            continue
+        if not math.isfinite(value):
+            problems.append(f"第 {number} 行数值不是有限数：{line[:60]}")
+            continue
+        values[parts[0].upper()] = value
+    if not values:
+        raise ValueError("文件里没有可识别的参数行。")
+    return values, problems
+
+
+def write_param_file(path: Path, values: dict, header: str = ""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"# {line}" for line in header.splitlines() if line]
+    lines += [f"{name},{format_value(value)}" for name, value in sorted(values.items())]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def same(a, b):
+    return float32(a) == float32(b)
+
+
+def diff(current: dict, wanted: dict, include_volatile=False):
+    changed, missing, unchanged, skipped = [], [], 0, []
+    for name, value in sorted(wanted.items()):
+        if VOLATILE.match(name) and not include_volatile:
+            skipped.append(name)
+        elif name not in current:
+            missing.append(name)
+        elif same(current[name], value):
+            unchanged += 1
+        else:
+            changed.append({"name": name, "current": current[name], "file": value})
+    extra = sorted(set(current) - set(wanted))
+    return {"changed": changed, "unchanged_count": unchanged, "not_on_vehicle": missing,
+            "skipped_board_specific": skipped, "only_on_vehicle_count": len(extra),
+            "only_on_vehicle_sample": extra[:40]}
+
+
+def metadata_file(vehicle="Rover", version=None):
+    """Mission Planner caches Rover.apm.pdef.xml / ArduCopter.apm.pdef.xml plus versioned copies
+    such as Rover4.7.1.apm.pdef.xml. Prefer the firmware's exact version, then the newest."""
+    override = os.environ.get("MPMCP_PARAM_XML")
+    if override:
+        return Path(override)
+    found = []
+    for folder in META_DIRS:
+        for path in folder.glob(f"*{vehicle}*.apm.pdef.xml"):
+            ver = re.fullmatch(rf"(?:Ardu)?{vehicle}([0-9.]*)\.apm\.pdef\.xml", path.name)
+            if ver:
+                key = tuple(int(x) for x in ver[1].split(".") if x)
+                found.append((bool(version) and key == tuple(version), key, path))
+    if not found:
+        return None
+    return max(found)[2]
+
+
+@lru_cache(maxsize=4)
+def load_metadata(path: Path):
+    table = {}
+    for param in ET.parse(path).iter("param"):
+        name = param.get("name", "").split(":")[-1]
+        if not name:
+            continue
+        info = {"display_name": param.get("humanName"), "description": param.get("documentation")}
+        for field in param.findall("field"):
+            info[field.get("name", "").lower()] = (field.text or "").strip()
+        values = {v.get("code"): (v.text or "").strip() for v in param.iter("value")}
+        if values:
+            info["values"] = values
+        table[name] = {k: v for k, v in info.items() if v}
+    return table
+
+
+def describe(names, version=None, vehicle="Rover"):
+    path = metadata_file(vehicle, version)
+    if path is None or not path.is_file():
+        return None, {}
+    table = load_metadata(path)
+    return path, {name: table.get(name) for name in names}
+
+
+def check_value(meta, value):
+    """Return warnings when a value falls outside the documented range or value list."""
+    if not meta:
+        return []
+    warnings = []
+    if "range" in meta:
+        try:
+            low, high = (float(x) for x in meta["range"].split()[:2])
+            if not low <= value <= high:
+                warnings.append(f"超出文档范围 {meta['range']}")
+        except ValueError:
+            pass
+    if "values" in meta and "bitmask" not in meta:
+        if format_value(value) not in meta["values"]:
+            warnings.append("不在文档列出的取值中")
+    return warnings

@@ -1,0 +1,15 @@
+[project]
+name = "missionplanner-mcp"
+version = "0.2.0"
+description = "MCP server that gives AI assistants Mission Planner-style control of ArduPilot vehicles: telemetry, parameters, missions, modes and DataFlash logs"
+readme = "README.md"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.12,<2",
+    "pymavlink>=2.4.49,<3",
+    "pyserial>=3.5,<4",
+    "filelock>=3.13,<4",
+    "matplotlib>=3.8,<4",
+]

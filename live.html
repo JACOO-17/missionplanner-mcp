@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ArduPilot 实时监视</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f6;color:#182e38;font:16px system-ui,sans-serif}main{max-width:1080px;margin:auto;padding:24px}header,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between}h1{font-size:26px}h2{font-size:18px}section,details{background:#fff;border:1px solid #d2dcdf;border-radius:8px;padding:16px;margin:14px 0}#metrics{font-size:19px;line-height:1.8}pre{overflow:auto;max-height:350px}#events{max-height:240px;overflow:auto;white-space:pre-wrap}table{width:100%;border-collapse:collapse}td,th{text-align:left;border-bottom:1px solid #eee;padding:5px}input,button{font:inherit;padding:6px}nav{margin-bottom:12px}small{color:#47616b}</style>
+<main><header><h1>ArduPilot 实时监视</h1><strong id="link"></strong></header>
+<section><h2>航行状态</h2><div id="metrics"></div><small id="ages"></small></section>
+<section><h2>飞控消息</h2><div id="events" role="log"></div></section>
+<section><h2>全部参数</h2><nav><input id="search" placeholder="按参数名筛选" aria-label="按参数名筛选"><button id="prev">上一页</button><button id="next">下一页</button><small id="count"></small></nav>
+<table><thead><tr><th>索引</th><th>参数</th><th>当前值</th><th>MAV 类型</th></tr></thead><tbody></tbody></table></section>
+<details><summary>原始遥测与数据年龄</summary><pre id="raw"></pre></details></main>
+<script>
+const el=id=>document.getElementById(id);let offset=0,cursor=0,next=null;
+el('prev').onclick=()=>offset=Math.max(0,offset-60);el('next').onclick=()=>{if(next!==null)offset=next};el('search').oninput=()=>offset=0;
+const levels=['紧急','警报','严重','错误','警告','注意','信息','调试'];
+async function tick(){try{
+ const q=new URLSearchParams({offset,after:cursor,search:el('search').value});const r=await fetch('state?'+q);if(!r.ok)throw Error(r.status);
+ const {state:s,events:e,table:t}=await r.json();const d=s.telemetry,h=d.HEARTBEAT,g=d.GPS_RAW_INT,v=d.VFR_HUD,b=d.SYS_STATUS;
+ el('link').textContent=s.port+' · '+(s.online?'在线':'心跳超时 / 等待连接');
+ el('metrics').textContent=[h?.mode??'模式未知',h?(h.armed?'已解锁':'已上锁'):'锁定状态未知','GPS '+(g?.fix_type??'—')+' / '+(g?.satellites_visible===255?'—':g?.satellites_visible??'—')+' 星','航速 '+(v?.groundspeed?.toFixed(2)??'—')+' m/s','电压 '+(b&&b.voltage_battery!==65535?(b.voltage_battery/1000).toFixed(2):'—')+' V'].join('　');
+ el('ages').textContent=['心跳','GPS','速度','电源'].map((n,i)=>n+' '+([h,g,v,b][i]?.age_s??'—')+' s 前').join('　');
+ const box=el('events');for(const item of e.events){const row=document.createElement('div');row.textContent=item.utc+'  '+levels[item.severity]+'  '+item.text;box.prepend(row)}while(box.children.length>160)box.lastChild.remove();cursor=e.cursor;
+ el('count').textContent='已收 '+t.received+' / '+t.expected+' · 匹配 '+t.matched+' · 第 '+(Math.floor(offset/60)+1)+' 页';el('prev').disabled=offset===0;next=t.next_offset;el('next').disabled=next===null;
+ const tbody=document.querySelector('tbody');tbody.replaceChildren();for(const p of t.rows){const tr=tbody.insertRow();for(const cell of [p.index,p.name,p.value,p.type])tr.insertCell().textContent=cell??'—'}
+ el('raw').textContent=JSON.stringify(d,null,2);
+ }catch(err){el('link').textContent='连接中断，请检查 MCP 会话'}finally{setTimeout(tick,1000)}}tick();
+</script></html>
