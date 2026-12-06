@@ -1,5 +1,5 @@
 """Turn live telemetry into a preflight health report, like Mission Planner's HUD warnings and status tab."""
-from flightlog import DIALECT as M
+from .flightlog import DIALECT as M
 
 SENSORS = {
     "3D_GYRO": "陀螺仪", "3D_ACCEL": "加速度计", "3D_MAG": "罗盘", "ABSOLUTE_PRESSURE": "气压计",

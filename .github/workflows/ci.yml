@@ -27,4 +27,6 @@ jobs:
         run: uv sync --locked --python 3.12
       - name: Unit and protocol tests
         # test_sitl.py skips itself: the runner has no Mission Planner SITL binary.
-        run: uv run --locked python -m unittest -v
+        run: uv run --locked python -m unittest discover -s tests -v
+      - name: Build wheel and sdist
+        run: uv build --out-dir dist

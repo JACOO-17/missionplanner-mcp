@@ -2,9 +2,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import mission
-import paramfiles
-from server import fill_fence_counts
+from missionplanner_mcp import mission
+from missionplanner_mcp import paramfiles
+from missionplanner_mcp.server import fill_fence_counts
 
 
 class MissionTests(unittest.TestCase):

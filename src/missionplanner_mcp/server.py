@@ -9,15 +9,15 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 from mcp.server.fastmcp import FastMCP, Image
-import flightlog
-from flightlog import connected, directory, download, list_ports
-from analysis import summarize
-from diagnose import diagnose
-from live import Live
-from viewer import Viewer
-import logtools
-import mission as missions
-import paramfiles
+from . import flightlog
+from .flightlog import connected, directory, download, list_ports
+from .analysis import summarize
+from .diagnose import diagnose
+from .live import Live
+from .viewer import Viewer
+from . import logtools
+from . import mission as missions
+from . import paramfiles
 
 @contextlib.asynccontextmanager
 async def quiet_stdout(app):
@@ -35,7 +35,16 @@ Name = Annotated[str, Field(pattern=r"^[A-Za-z0-9_]{1,16}$")]
 Value = Annotated[float, Field(allow_inf_nan=False)]
 MissionType = Literal["mission", "fence", "rally"]
 LocalPath = Annotated[str, Field(min_length=3, max_length=400, description="本机绝对路径")]
-DATA = Path(os.environ.get("MPMCP_DATA_DIR", Path(__file__).parent / "downloads")).resolve()
+
+
+def default_data_dir():
+    """Installed packages must not write next to their code; use the per-user data folder."""
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "missionplanner-mcp"
+    return Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "missionplanner-mcp"
+
+
+DATA = Path(os.environ.get("MPMCP_DATA_DIR") or default_data_dir()).resolve()
 LOGS = Path(os.environ.get("MPMCP_LOG_DIR", DATA)).resolve()
 session = None
 viewer = None
@@ -213,7 +222,7 @@ def set_parameters(values: Annotated[dict[Name, Value], Field(min_length=1, max_
 
 @mcp.tool()
 def save_parameter_file(path: LocalPath | None = None) -> dict:
-    """把飞控全部参数保存为 Mission Planner 格式的 .param 文件（NAME,VALUE）。不给 path 时存到 downloads/params。"""
+    """把飞控全部参数保存为 Mission Planner 格式的 .param 文件（NAME,VALUE）。不给 path 时存到数据目录的 params 子目录。"""
     live = current()
     values = live.snapshot()
     target = absolute(path) if path else DATA / "params" / f"params-{stamp()}.param"
@@ -554,7 +563,7 @@ def make_board_dir(path: RemotePath, port: Port | None = None, baud: Baud = 5760
 # ---------------- local log analysis ----------------
 @mcp.tool()
 def list_local_logs() -> list[dict]:
-    """列出已下载到本机的 .BIN 日志（MPMCP_LOG_DIR，默认 downloads）。"""
+    """列出已下载到本机的 .BIN 日志（MPMCP_LOG_DIR，默认为数据目录）。"""
     files = sorted(LOGS.glob("*.BIN"), key=lambda p: p.stat().st_mtime, reverse=True) if LOGS.exists() else []
     return [{"path": str(p), "size_mb": round(p.stat().st_size / 2**20, 2),
              "modified": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(p.stat().st_mtime))} for p in files[:100]]
@@ -617,5 +626,9 @@ def analyze_log(path: LocalPath) -> dict:
         return summarize(absolute(path))
 
 
-if __name__ == "__main__":
+def main():
     mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

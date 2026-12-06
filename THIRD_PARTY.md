@@ -1,6 +1,6 @@
 # 第三方组件与参考
 
-本项目源码以 [GPL-3.0](LICENSE) 发布。运行时依赖保留各自许可，通过 `uv sync` 从 PyPI 安装，不随仓库分发。
+本项目源码以 [GPL-3.0](LICENSE) 发布。运行时依赖保留各自许可，由 `uv sync`、`uvx` 或 pip 从 PyPI 安装，不随仓库和安装包分发。
 
 | 组件 | 锁定版本 | 许可 | 用途 |
 | --- | --- | --- | --- |
@@ -10,6 +10,7 @@
 | [filelock](https://github.com/tox-dev/filelock) | 3.32.7 | MIT | 日志下载的文件锁 |
 | [matplotlib](https://matplotlib.org) | 3.11.2 | Matplotlib License（PSF 类） | 日志曲线图和航迹图 |
 | numpy、pillow 等 | 见 `uv.lock` | BSD / MIT-CMU 等 | matplotlib 的依赖 |
+| [hatchling](https://github.com/pypa/hatch) | 构建时安装 | MIT | 打包 wheel 和 sdist，不进入安装包 |
 
 完整的传递依赖和哈希见 [uv.lock](uv.lock)。
 

@@ -7,11 +7,10 @@ import threading
 import time
 import unittest
 import urllib.request
-from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from flightlog import DIALECT as M, mavutil
+from missionplanner_mcp.flightlog import DIALECT as M, mavutil
 
 
 class LiveProtocolTests(unittest.TestCase):
@@ -60,7 +59,7 @@ class LiveProtocolTests(unittest.TestCase):
                 radio.mav.param_value_send(name.encode(), params[name], 9 if row == 0 else 4, 2, row)
 
         async def exercise():
-            spec = StdioServerParameters(command=sys.executable, args=[str(Path(__file__).with_name("server.py"))])
+            spec = StdioServerParameters(command=sys.executable, args=["-m", "missionplanner_mcp"])
             async with stdio_client(spec) as pipes, ClientSession(*pipes) as client:
                 await client.initialize()
 

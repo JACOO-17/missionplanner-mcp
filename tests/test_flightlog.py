@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from flightlog import (ACK, BURST, CRC, EOF, HEADER, LIST, NAK, OPEN, READ, TERMINATE,
+from missionplanner_mcp.flightlog import (ACK, BURST, CRC, EOF, HEADER, LIST, NAK, OPEN, READ, TERMINATE,
                        Board, directory, download)
 
 

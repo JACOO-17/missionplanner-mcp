@@ -1,11 +1,26 @@
 [project]
 name = "missionplanner-mcp"
-version = "0.3.0"
+version = "0.4.0"
 description = "MCP server that gives AI assistants Mission Planner-style control of ArduPilot vehicles: telemetry, parameters, missions, guided control, preflight checks, onboard files and DataFlash log diagnosis"
 readme = "README.md"
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
+authors = [{ name = "3356153957" }]
+keywords = ["mcp", "mcp-server", "ardupilot", "mavlink", "mission-planner", "ground-control-station", "drone", "usv"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Natural Language :: Chinese (Simplified)",
+    "Natural Language :: English",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+]
 dependencies = [
     "mcp>=1.12,<2",
     "pymavlink>=2.4.49,<3",
@@ -13,3 +28,19 @@ dependencies = [
     "filelock>=3.13,<4",
     "matplotlib>=3.8,<4",
 ]
+
+[project.scripts]
+missionplanner-mcp = "missionplanner_mcp.server:main"
+
+[project.urls]
+Homepage = "https://github.com/3356153957/missionplanner-mcp"
+Documentation = "https://github.com/3356153957/missionplanner-mcp#readme"
+Issues = "https://github.com/3356153957/missionplanner-mcp/issues"
+Changelog = "https://github.com/3356153957/missionplanner-mcp/releases"
+
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "docs", "README.md", "README.en.md", "VALIDATION.md", "THIRD_PARTY.md", "LICENSE"]

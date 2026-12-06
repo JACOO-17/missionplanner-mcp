@@ -5,9 +5,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from diagnose import diagnose
-from flightlog import DIALECT as M
-import health
+from missionplanner_mcp.diagnose import diagnose
+from missionplanner_mcp.flightlog import DIALECT as M
+from missionplanner_mcp import health
 
 TYPES = {"Q": "Q", "B": "B", "H": "H", "h": "h", "I": "I", "i": "i", "f": "f", "Z": "64s", "N": "16s",
          "c": "h", "C": "H", "L": "i"}

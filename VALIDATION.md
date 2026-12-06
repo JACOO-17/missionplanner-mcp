@@ -1,7 +1,8 @@
 # Validation
 
-Verification date: 2026-12-06. Version: 0.3.0. Windows 11, Python 3.12.10.
+Verification date: 2026-12-06. Version: 0.4.0. Windows 11, Python 3.12.10.
 
+- The code is an installable package (`src/missionplanner_mcp`, console script `missionplanner-mcp`); tests live in `tests/` and start the server with `python -m missionplanner_mcp`. The built wheel contains the 12 modules, `live.html` and the license; installed from that wheel with `uvx --isolated --from <wheel>`, the console script started as an MCP stdio server and listed all 42 tools. CI builds the wheel and sdist on every push.
 - 19 local tests pass: 18 unit and protocol tests plus the end-to-end SITL test. GitHub Actions runs the 18 that need no simulator on `windows-latest`; `test_sitl.py` skips itself there.
 - `test_live.py` drives the real MCP stdio transport against a scripted MAVLink peer over UDP loopback. It covers the full parameter list with a lost index being re-requested, a verified write, a refused write read back unchanged, refusal while armed, STATUSTEXT capture and the local viewer endpoint.
 - `test_flightlog.py` covers MAVFTP listing, per-block reads with a lost reply and resume, burst reads that recover a dropped block, CRC rejection of corrupted data, and clean-up with a warning when a log changes between calls.
@@ -12,6 +13,6 @@ Verification date: 2026-12-06. Version: 0.3.0. Windows 11, Python 3.12.10.
 - Two MAVFTP issues found on SITL are fixed and covered by tests: a stale-retry reply after single-block burst reads left the file open, and a session from an earlier tool call blocked the next one with NoSessionsAvailable. A third, a parameter list cut short when scripting adds parameters after a reboot, made resync take minutes; the list is now re-requested and gaps filled ten at a time.
 - Burst download was checked byte-for-byte against the SITL log on disk (1.5 MB, 456 KiB/s over local TCP). File uploads run at about 7 KB/s over local TCP, one 239-byte block per round trip.
 - The README screenshot of the live monitor and both plots come from a demo run: a motorboat at ArduPilot's CMAC test location, about 404 m of AUTO mission. They contain no real vehicle data.
-- The `uv --directory … run python server.py` registration shown in the README was started as an MCP stdio server and listed all 42 tools.
+- The `uv --directory … run missionplanner-mcp` registration shown in the README was started as an MCP stdio server and listed all 42 tools.
 
-Not verified: real Pixhawk hardware, serial telemetry radios (including the RADIO_STATUS readout), USB disconnects during reboot, UDP forwarding from Mission Planner, guided control on ArduCopter / ArduPlane / ArduSub, diagnosis thresholds against real boat logs, Linux and macOS. Per-vehicle parameter metadata and mode names are implemented for those vehicles but have only been exercised with ArduRover.
+Not verified: publishing to PyPI (the tag workflow has not run yet), real Pixhawk hardware, serial telemetry radios (including the RADIO_STATUS readout), USB disconnects during reboot, UDP forwarding from Mission Planner, guided control on ArduCopter / ArduPlane / ArduSub, diagnosis thresholds against real boat logs, Linux and macOS. Per-vehicle parameter metadata and mode names are implemented for those vehicles but have only been exercised with ArduRover.

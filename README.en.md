@@ -2,18 +2,18 @@
 
 <p align="center">Let AI assistants operate ArduPilot autopilots the way Mission Planner does.</p>
 
-<p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
+<p align="center"><a href="https://github.com/3356153957/missionplanner-mcp/blob/main/README.md">简体中文</a> · <strong>English</strong></p>
 
 <p align="center">
   <a href="https://github.com/3356153957/missionplanner-mcp/actions/workflows/ci.yml"><img src="https://github.com/3356153957/missionplanner-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-1E5AA8" alt="GPL-3.0"></a>
+  <a href="https://github.com/3356153957/missionplanner-mcp/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-1E5AA8" alt="GPL-3.0"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB" alt="Python 3.11+"></a>
   <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-stdio-6E56CF" alt="MCP stdio"></a>
 </p>
 
 <p align="center"><a href="#quick-start">Quick start</a> · <a href="#tools">Tools</a> · <a href="#safety-notes">Safety notes</a> · <a href="#development-and-tests">Development</a></p>
 
-<p align="center"><img src="docs/live-monitor-demo.png" width="760" alt="Live monitor page in AUTO mode with status, autopilot messages and the full parameter table, from a SITL motorboat"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/3356153957/missionplanner-mcp/main/docs/live-monitor-demo.png" width="760" alt="Live monitor page in AUTO mode with status, autopilot messages and the full parameter table, from a SITL motorboat"></p>
 
 Tuning means hunting through Mission Planner's parameter list and checking each change; reviewing a flight means opening the log browser and picking fields to plot. Mission Planner MCP exposes those ground-station tasks as [MCP](https://modelcontextprotocol.io) tools, so assistants such as Claude or Codex can talk MAVLink to the autopilot and do them from one sentence:
 
@@ -39,7 +39,7 @@ The screenshot and plots come from a real ArduRover SITL motorboat run at ArduPi
 - **Log review**: overview, field series with statistics, logged parameters, line plots and GPS track maps.
 - **Log diagnosis**: like Mission Planner's Auto Analysis, checks vibration, compass motor interference, GPS, EKF, battery sag, board power, CPU and failsafes, with a verdict and the numbers behind it.
 
-<p align="center"><img src="docs/track-demo.png" width="420" alt="GPS track of the SITL motorboat after an AUTO mission, coloured by speed with waypoints and mode changes"> <img src="docs/plot-demo.png" width="420" alt="Speed, voltage, current and servo output from the same log"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/3356153957/missionplanner-mcp/main/docs/track-demo.png" width="420" alt="GPS track of the SITL motorboat after an AUTO mission, coloured by speed with waypoints and mode changes"> <img src="https://raw.githubusercontent.com/3356153957/missionplanner-mcp/main/docs/plot-demo.png" width="420" alt="Speed, voltage, current and servo output from the same log"></p>
 
 ## Quick start
 
@@ -56,7 +56,7 @@ Requires Windows, Python 3.11+ and [uv](https://docs.astral.sh/uv/).
 2. Register it with your MCP client, replacing the path. Claude Code:
 
    ```powershell
-   claude mcp add missionplanner -- uv --directory C:\path\to\missionplanner-mcp run python server.py
+   claude mcp add missionplanner -- uv --directory C:\path\to\missionplanner-mcp run missionplanner-mcp
    ```
 
 3. Connect: "list serial ports and connect to COM3 at 57600" for USB or a telemetry radio, or "connect to tcp:127.0.0.1:5762" for SITL.
@@ -72,7 +72,7 @@ Project `.mcp.json` for Claude Code, or `%APPDATA%\Claude\claude_desktop_config.
   "mcpServers": {
     "missionplanner": {
       "command": "uv",
-      "args": ["--directory", "C:/path/to/missionplanner-mcp", "run", "python", "server.py"]
+      "args": ["--directory", "C:/path/to/missionplanner-mcp", "run", "missionplanner-mcp"]
     }
   }
 }
@@ -83,7 +83,7 @@ Codex `~/.codex/config.toml`. One log download call can take about 25 s, so rais
 ```toml
 [mcp_servers.missionplanner]
 command = "uv"
-args = ["--directory", 'C:\path\to\missionplanner-mcp', "run", "python", "server.py"]
+args = ["--directory", 'C:\path\to\missionplanner-mcp', "run", "missionplanner-mcp"]
 tool_timeout_sec = 90
 ```
 
@@ -140,15 +140,14 @@ Parameter and log-field documentation is read from the official files Mission Pl
 
 ## Data and privacy
 
-Everything runs locally and nothing contacts the internet. The live monitor listens on `127.0.0.1` only, behind a random URL token. Exported and downloaded files go to:
+Everything runs locally and nothing contacts the internet. The live monitor listens on `127.0.0.1` only, behind a random URL token. Exported and downloaded files go to the per-user data folder (`%LOCALAPPDATA%\missionplanner-mcp` on Windows, `~/.local/share/missionplanner-mcp` on Linux and macOS):
 
 ```text
-missionplanner-mcp/
-└── downloads/                 change with MPMCP_DATA_DIR
-    ├── 00000012-xxxxxxxx.BIN  onboard logs, named with their CRC32 (MPMCP_LOG_DIR)
-    ├── params/                exported parameters and pre-import backups
-    ├── files/                 files downloaded from the autopilot
-    └── plots/                 line plots and track maps
+missionplanner-mcp/            change with MPMCP_DATA_DIR
+├── 00000012-xxxxxxxx.BIN  onboard logs, named with their CRC32 (MPMCP_LOG_DIR)
+├── params/                exported parameters and pre-import backups
+├── files/                 files downloaded from the autopilot
+└── plots/                 line plots and track maps
 ```
 
 | Variable | Purpose |
@@ -162,15 +161,16 @@ missionplanner-mcp/
 
 ```powershell
 uv sync --locked
-uv run --locked python -m unittest -v
+uv run --locked python -m unittest discover -s tests -v
+uv build
 ```
 
 `test_sitl.py` starts an ArduRover motorboat SITL and, using only MCP tool calls, goes through parameters and parameter files; missions, fences and rally points; a preflight check, arming and a real AUTO mission with a guided detour that rejoins the route; a Lua script upload; log download, analysis and diagnosis; and finally a reboot, checking that the link reconnects, parameters resync and the script runs. It takes about two minutes and skips itself when no simulator is found. GitHub Actions runs the other tests.
 
-See [VALIDATION.md](VALIDATION.md) for what is covered and what is not. So far it has been fully exercised only on ArduRover SITL; real Pixhawk hardware, telemetry radios, Copter and Plane are untested.
+See [VALIDATION.md](https://github.com/3356153957/missionplanner-mcp/blob/main/VALIDATION.md) for what is covered and what is not. So far it has been fully exercised only on ArduRover SITL; real Pixhawk hardware, telemetry radios, Copter and Plane are untested.
 
 ## Credits and license
 
-Built on [pymavlink](https://github.com/ArduPilot/pymavlink) and the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk). File formats and workflows follow [Mission Planner](https://github.com/ArduPilot/MissionPlanner); the code is written independently. See [THIRD_PARTY.md](THIRD_PARTY.md) for dependencies.
+Built on [pymavlink](https://github.com/ArduPilot/pymavlink) and the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk). File formats and workflows follow [Mission Planner](https://github.com/ArduPilot/MissionPlanner); the code is written independently. See [THIRD_PARTY.md](https://github.com/3356153957/missionplanner-mcp/blob/main/THIRD_PARTY.md) for dependencies.
 
-Source code is licensed under [GPL-3.0](LICENSE). This project is not affiliated with ArduPilot or Mission Planner.
+Source code is licensed under [GPL-3.0](https://github.com/3356153957/missionplanner-mcp/blob/main/LICENSE). This project is not affiliated with ArduPilot or Mission Planner.

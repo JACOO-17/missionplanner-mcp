@@ -69,7 +69,7 @@ class SitlTests(unittest.TestCase):
 
     async def exercise(self, work):
         env = {**os.environ, "MPMCP_DATA_DIR": str(work / "data")}
-        spec = StdioServerParameters(command=sys.executable, args=[str(Path(__file__).with_name("server.py"))], env=env)
+        spec = StdioServerParameters(command=sys.executable, args=["-m", "missionplanner_mcp"], env=env)
         async with stdio_client(spec) as pipes, ClientSession(*pipes) as client:
             await client.initialize()
 

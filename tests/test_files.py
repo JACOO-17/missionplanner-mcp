@@ -2,8 +2,8 @@
 import unittest
 from types import SimpleNamespace
 
-import flightlog
-from flightlog import (ACK, BURST, CREATE, CRC, EOF, HEADER, LIST, MKDIR, NAK, OPEN, REMOVE, RESET, TERMINATE,
+from missionplanner_mcp import flightlog
+from missionplanner_mcp.flightlog import (ACK, BURST, CREATE, CRC, EOF, HEADER, LIST, MKDIR, NAK, OPEN, REMOVE, RESET, TERMINATE,
                        WRITE, Board, RemoteError)
 
 

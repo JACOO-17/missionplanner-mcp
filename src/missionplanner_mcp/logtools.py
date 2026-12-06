@@ -12,7 +12,7 @@ from pathlib import Path
 
 from pymavlink import DFReader, mavutil
 
-import mission as missions
+from . import mission as missions
 
 MP_DATA = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Mission Planner"
 # Vehicle -> (flight mode names, Mission Planner log field documentation file)

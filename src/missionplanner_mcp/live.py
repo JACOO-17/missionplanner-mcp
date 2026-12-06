@@ -8,9 +8,9 @@ from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
-from flightlog import DIALECT, Board, mavutil, open_link
-import health
-import mission as missions
+from .flightlog import DIALECT, Board, mavutil, open_link
+from . import health
+from . import mission as missions
 
 M = DIALECT
 TELEMETRY = {"GPS_RAW_INT", "SYS_STATUS", "VFR_HUD", "ATTITUDE", "MISSION_CURRENT", "GLOBAL_POSITION_INT",

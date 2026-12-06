@@ -2,18 +2,18 @@
 
 <p align="center">让 AI 助手像 Mission Planner 一样操作 ArduPilot 飞控。</p>
 
-<p align="center"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
+<p align="center"><strong>简体中文</strong> · <a href="https://github.com/3356153957/missionplanner-mcp/blob/main/README.en.md">English</a></p>
 
 <p align="center">
   <a href="https://github.com/3356153957/missionplanner-mcp/actions/workflows/ci.yml"><img src="https://github.com/3356153957/missionplanner-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-1E5AA8" alt="GPL-3.0"></a>
+  <a href="https://github.com/3356153957/missionplanner-mcp/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-1E5AA8" alt="GPL-3.0"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB" alt="Python 3.11+"></a>
   <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-stdio-6E56CF" alt="MCP stdio"></a>
 </p>
 
 <p align="center"><a href="#快速开始">快速开始</a> · <a href="#工具一览">工具一览</a> · <a href="#使用须知">使用须知</a> · <a href="#开发与测试">开发与测试</a></p>
 
-<p align="center"><img src="docs/live-monitor-demo.png" width="760" alt="实时监视页：AUTO 模式下的航行状态、飞控消息和全部参数表，数据来自 SITL 模拟船"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/3356153957/missionplanner-mcp/main/docs/live-monitor-demo.png" width="760" alt="实时监视页：AUTO 模式下的航行状态、飞控消息和全部参数表，数据来自 SITL 模拟船"></p>
 
 调参数要在 Mission Planner 的参数表里一个个找，改完还要逐个核对；看日志要打开日志浏览器挑字段画图。Mission Planner MCP 把这些地面站操作做成 [MCP](https://modelcontextprotocol.io) 工具，Claude、Codex 等 AI 助手可以直接通过 MAVLink 连接飞控，用一句话完成：
 
@@ -39,7 +39,7 @@
 - **看日志**：日志概览、字段曲线与统计、日志内参数、曲线图和 GPS 航迹图。
 - **日志诊断**：类似 Mission Planner 的 Auto Analysis，逐项检查振动、罗盘电机干扰、GPS、EKF、电池压降、飞控供电、CPU 和失控保护，给出结论和数值依据。
 
-<p align="center"><img src="docs/track-demo.png" width="420" alt="SITL 模拟船跑完 AUTO 航线后的 GPS 航迹，颜色表示航速，叠加任务航点和模式切换"> <img src="docs/plot-demo.png" width="420" alt="同一份日志的航速、电压、电流和舵机输出曲线"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/3356153957/missionplanner-mcp/main/docs/track-demo.png" width="420" alt="SITL 模拟船跑完 AUTO 航线后的 GPS 航迹，颜色表示航速，叠加任务航点和模式切换"> <img src="https://raw.githubusercontent.com/3356153957/missionplanner-mcp/main/docs/plot-demo.png" width="420" alt="同一份日志的航速、电压、电流和舵机输出曲线"></p>
 
 ## 快速开始
 
@@ -56,7 +56,7 @@
 2. 注册到 AI 客户端，把路径换成实际目录。Claude Code：
 
    ```powershell
-   claude mcp add missionplanner -- uv --directory C:\path\to\missionplanner-mcp run python server.py
+   claude mcp add missionplanner -- uv --directory C:\path\to\missionplanner-mcp run missionplanner-mcp
    ```
 
 3. 连接飞控。USB 或数传电台说「列出串口，连接 COM3，波特率 57600」；SITL 模拟器说「连接 tcp:127.0.0.1:5762」。
@@ -72,7 +72,7 @@ Claude Code 项目级 `.mcp.json`，或 Claude Desktop 的 `%APPDATA%\Claude\cla
   "mcpServers": {
     "missionplanner": {
       "command": "uv",
-      "args": ["--directory", "C:/path/to/missionplanner-mcp", "run", "python", "server.py"]
+      "args": ["--directory", "C:/path/to/missionplanner-mcp", "run", "missionplanner-mcp"]
     }
   }
 }
@@ -83,7 +83,7 @@ Codex 的 `~/.codex/config.toml`。下载日志单次最长约 25 秒，超时�
 ```toml
 [mcp_servers.missionplanner]
 command = "uv"
-args = ["--directory", 'C:\path\to\missionplanner-mcp', "run", "python", "server.py"]
+args = ["--directory", 'C:\path\to\missionplanner-mcp', "run", "missionplanner-mcp"]
 tool_timeout_sec = 90
 ```
 
@@ -140,15 +140,14 @@ cd "$([Environment]::GetFolderPath('MyDocuments'))\Mission Planner\sitl"; .\Ardu
 
 ## 数据与隐私
 
-本工具只在本机运行，不访问互联网。实时监视页只监听 `127.0.0.1`，网址带随机令牌。导出和下载的文件保存在：
+本工具只在本机运行，不访问互联网。实时监视页只监听 `127.0.0.1`，网址带随机令牌。导出和下载的文件保存在用户数据目录（Windows 为 `%LOCALAPPDATA%\missionplanner-mcp`，Linux/macOS 为 `~/.local/share/missionplanner-mcp`）：
 
 ```text
-missionplanner-mcp/
-└── downloads/                 MPMCP_DATA_DIR 可改
-    ├── 00000012-xxxxxxxx.BIN  板载日志，文件名带 CRC32（MPMCP_LOG_DIR 可单独指定）
-    ├── params/                导出的参数和导入前的自动备份
-    ├── files/                 从飞控下载的文件
-    └── plots/                 曲线图和航迹图
+missionplanner-mcp/            MPMCP_DATA_DIR 可改
+├── 00000012-xxxxxxxx.BIN  板载日志，文件名带 CRC32（MPMCP_LOG_DIR 可单独指定）
+├── params/                导出的参数和导入前的自动备份
+├── files/                 从飞控下载的文件
+└── plots/                 曲线图和航迹图
 ```
 
 | 环境变量 | 用途 |
@@ -162,15 +161,16 @@ missionplanner-mcp/
 
 ```powershell
 uv sync --locked
-uv run --locked python -m unittest -v
+uv run --locked python -m unittest discover -s tests -v
+uv build
 ```
 
 `test_sitl.py` 会自动启动 ArduRover 船模 SITL，只通过 MCP 工具调用完成全流程：参数与参数文件，航线、围栏和集结点，自检后解锁并实际跑 AUTO 航线，中途引导绕行再接回航线，上传 Lua 脚本，下载、分析和诊断日志，最后重启飞控，确认自动重连、参数重新同步、脚本开始运行。全程约 2 分钟，找不到模拟器时自动跳过。GitHub Actions 运行其余测试。
 
-测试覆盖范围和尚未验证的场景见 [验证范围](VALIDATION.md)。目前只在 ArduRover SITL 上完整验证；真实 Pixhawk、数传电台以及 Copter / Plane 尚未实测。
+测试覆盖范围和尚未验证的场景见 [验证范围](https://github.com/3356153957/missionplanner-mcp/blob/main/VALIDATION.md)。目前只在 ArduRover SITL 上完整验证；真实 Pixhawk、数传电台以及 Copter / Plane 尚未实测。
 
 ## 致谢与许可
 
-基于 [pymavlink](https://github.com/ArduPilot/pymavlink) 和 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)。文件格式与交互参考 [Mission Planner](https://github.com/ArduPilot/MissionPlanner)，代码独立编写。依赖与来源见 [第三方说明](THIRD_PARTY.md)。
+基于 [pymavlink](https://github.com/ArduPilot/pymavlink) 和 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)。文件格式与交互参考 [Mission Planner](https://github.com/ArduPilot/MissionPlanner)，代码独立编写。依赖与来源见 [第三方说明](https://github.com/3356153957/missionplanner-mcp/blob/main/THIRD_PARTY.md)。
 
-源码采用 [GPL-3.0](LICENSE)。本项目与 ArduPilot、Mission Planner 无隶属关系。
+源码采用 [GPL-3.0](https://github.com/3356153957/missionplanner-mcp/blob/main/LICENSE)。本项目与 ArduPilot、Mission Planner 无隶属关系。

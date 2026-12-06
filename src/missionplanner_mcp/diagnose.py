@@ -7,7 +7,7 @@ import math
 import re
 from collections import Counter, defaultdict
 
-import logtools
+from . import logtools
 
 OK, WARN, FAIL, NA = "OK", "WARN", "FAIL", "NA"
 RANK = {NA: 0, OK: 1, WARN: 2, FAIL: 3}

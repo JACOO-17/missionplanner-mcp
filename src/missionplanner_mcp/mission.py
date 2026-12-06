@@ -2,7 +2,7 @@
 import math
 from pathlib import Path
 
-from flightlog import DIALECT
+from .flightlog import DIALECT
 
 TYPES = {"mission": 0, "fence": 1, "rally": 2}
 FRAMES = {"GLOBAL": 0, "MISSION": 2, "GLOBAL_RELATIVE_ALT": 3, "GLOBAL_TERRAIN_ALT": 10,
