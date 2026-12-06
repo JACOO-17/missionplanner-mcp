@@ -1,3 +1,5 @@
+<!-- mcp-name: io.github.3356153957/missionplanner-mcp -->
+
 <h1 align="center">Mission Planner MCP</h1>
 
 <p align="center">让 AI 助手像 Mission Planner 一样操作 ArduPilot 飞控。</p>
@@ -7,6 +9,7 @@
 <p align="center">
   <a href="https://github.com/3356153957/missionplanner-mcp/actions/workflows/ci.yml"><img src="https://github.com/3356153957/missionplanner-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/3356153957/missionplanner-mcp/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-1E5AA8" alt="GPL-3.0"></a>
+  <a href="https://pypi.org/project/missionplanner-mcp/"><img src="https://img.shields.io/pypi/v/missionplanner-mcp?color=3775A9" alt="PyPI"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB" alt="Python 3.11+"></a>
   <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-stdio-6E56CF" alt="MCP stdio"></a>
 </p>
@@ -43,24 +46,18 @@
 
 ## 快速开始
 
-需要 Windows、Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)。
+需要 Windows 和 [uv](https://docs.astral.sh/uv/)，uv 会自动准备 Python 3.11+。
 
-1. 获取源码并安装依赖：
-
-   ```powershell
-   git clone https://github.com/3356153957/missionplanner-mcp.git
-   cd missionplanner-mcp
-   uv sync --locked
-   ```
-
-2. 注册到 AI 客户端，把路径换成实际目录。Claude Code：
+1. 注册到 AI 客户端。Claude Code：
 
    ```powershell
-   claude mcp add missionplanner -- uv --directory C:\path\to\missionplanner-mcp run missionplanner-mcp
+   claude mcp add missionplanner -- uvx missionplanner-mcp
    ```
 
-3. 连接飞控。USB 或数传电台说「列出串口，连接 COM3，波特率 57600」；SITL 模拟器说「连接 tcp:127.0.0.1:5762」。
-4. 之后直接描述要做的事。涉及解锁、切模式和上传航线时，先让 AI 复述将要执行的操作。
+   第一次启动要下载几十 MB 依赖。客户端提示连接超时的话，先在终端运行一次 `uvx missionplanner-mcp`，装完后按 Ctrl+C 退出，再重新连接。
+
+2. 连接飞控。USB 或数传电台说「列出串口，连接 COM3，波特率 57600」；SITL 模拟器说「连接 tcp:127.0.0.1:5762」。
+3. 之后直接描述要做的事。涉及解锁、切模式和上传航线时，先让 AI 复述将要执行的操作。
 
 <details>
 <summary><strong>Claude Desktop、Codex 和 .mcp.json 配置</strong></summary>
@@ -71,8 +68,8 @@ Claude Code 项目级 `.mcp.json`，或 Claude Desktop 的 `%APPDATA%\Claude\cla
 {
   "mcpServers": {
     "missionplanner": {
-      "command": "uv",
-      "args": ["--directory", "C:/path/to/missionplanner-mcp", "run", "missionplanner-mcp"]
+      "command": "uvx",
+      "args": ["missionplanner-mcp"]
     }
   }
 }
@@ -82,9 +79,23 @@ Codex 的 `~/.codex/config.toml`。下载日志单次最长约 25 秒，超时�
 
 ```toml
 [mcp_servers.missionplanner]
-command = "uv"
-args = ["--directory", 'C:\path\to\missionplanner-mcp', "run", "missionplanner-mcp"]
+command = "uvx"
+args = ["missionplanner-mcp"]
 tool_timeout_sec = 90
+```
+
+`uvx missionplanner-mcp@0.4.0` 可固定版本；`uv tool install missionplanner-mcp` 可长期安装，之后命令直接写 `missionplanner-mcp`。
+
+</details>
+
+<details>
+<summary><strong>从源码运行</strong></summary>
+
+```powershell
+git clone https://github.com/3356153957/missionplanner-mcp.git
+cd missionplanner-mcp
+uv sync --locked
+claude mcp add missionplanner -- uv --directory C:\path\to\missionplanner-mcp run missionplanner-mcp
 ```
 
 </details>

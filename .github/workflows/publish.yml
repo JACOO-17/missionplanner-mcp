@@ -2,6 +2,8 @@ name: Publish to PyPI
 
 # Runs when a version tag such as v0.4.0 is pushed. PyPI must first list this repository and
 # workflow (publish.yml, environment pypi) as a trusted publisher; no token is stored here.
+# After PyPI, the server is listed in the MCP Registry as io.github.3356153957/missionplanner-mcp,
+# again through GitHub OIDC. The registry checks the mcp-name line at the top of README.md.
 on:
   push:
     tags: ['v*']
@@ -26,12 +28,13 @@ jobs:
           python-version: '3.12'
       - name: Install uv
         run: python -m pip install "uv==0.11.25"
-      - name: Tag matches package version
+      - name: Tag matches package and server.json versions
         shell: bash
         run: |
           version="$(uv version --short)"
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match pyproject version $version"
+          listed="$(python -c "import json; d = json.load(open('server.json')); print(d['version'], d['packages'][0]['version'])")"
+          if [ "v$version" != "$GITHUB_REF_NAME" ] || [ "$listed" != "$version $version" ]; then
+            echo "Tag $GITHUB_REF_NAME, pyproject $version and server.json ($listed) must agree"
             exit 1
           fi
       - name: Install locked dependencies
@@ -42,3 +45,36 @@ jobs:
         run: uv build --out-dir dist
       - name: Publish
         run: uv publish --trusted-publishing always
+
+  registry:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.21
+      MCP_PUBLISHER_SHA256: ca2e5b24e8fc2718be4bb58ab086b39b7d60c79840c24b2057bc3f36d6ab2a59
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install mcp-publisher (pinned release, checksum verified)
+        run: |
+          curl -fsSL -o mcp-publisher.tar.gz             "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          echo "${MCP_PUBLISHER_SHA256}  mcp-publisher.tar.gz" | sha256sum --check
+          tar xzf mcp-publisher.tar.gz mcp-publisher
+      - name: Wait until PyPI serves this version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for attempt in $(seq 1 30); do
+            if curl -fsS -o /dev/null "https://pypi.org/pypi/missionplanner-mcp/${version}/json"; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "PyPI does not list missionplanner-mcp ${version} yet"
+          exit 1
+      - name: Publish to the MCP Registry
+        run: |
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish

@@ -1,3 +1,5 @@
+<!-- mcp-name: io.github.3356153957/missionplanner-mcp -->
+
 <h1 align="center">Mission Planner MCP</h1>
 
 <p align="center">Let AI assistants operate ArduPilot autopilots the way Mission Planner does.</p>
@@ -7,6 +9,7 @@
 <p align="center">
   <a href="https://github.com/3356153957/missionplanner-mcp/actions/workflows/ci.yml"><img src="https://github.com/3356153957/missionplanner-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/3356153957/missionplanner-mcp/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-1E5AA8" alt="GPL-3.0"></a>
+  <a href="https://pypi.org/project/missionplanner-mcp/"><img src="https://img.shields.io/pypi/v/missionplanner-mcp?color=3775A9" alt="PyPI"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB" alt="Python 3.11+"></a>
   <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-stdio-6E56CF" alt="MCP stdio"></a>
 </p>
@@ -43,24 +46,18 @@ The screenshot and plots come from a real ArduRover SITL motorboat run at ArduPi
 
 ## Quick start
 
-Requires Windows, Python 3.11+ and [uv](https://docs.astral.sh/uv/).
+Requires Windows and [uv](https://docs.astral.sh/uv/); uv provides Python 3.11+ itself.
 
-1. Get the source and install dependencies:
-
-   ```powershell
-   git clone https://github.com/3356153957/missionplanner-mcp.git
-   cd missionplanner-mcp
-   uv sync --locked
-   ```
-
-2. Register it with your MCP client, replacing the path. Claude Code:
+1. Register it with your MCP client. Claude Code:
 
    ```powershell
-   claude mcp add missionplanner -- uv --directory C:\path\to\missionplanner-mcp run missionplanner-mcp
+   claude mcp add missionplanner -- uvx missionplanner-mcp
    ```
 
-3. Connect: "list serial ports and connect to COM3 at 57600" for USB or a telemetry radio, or "connect to tcp:127.0.0.1:5762" for SITL.
-4. Describe what you want. Before arming, mode changes or mission uploads, ask the assistant to restate what it is about to do.
+   The first start downloads a few tens of MB of dependencies. If your client reports a connection timeout, run `uvx missionplanner-mcp` once in a terminal, press Ctrl+C when it has installed, and reconnect.
+
+2. Connect: "list serial ports and connect to COM3 at 57600" for USB or a telemetry radio, or "connect to tcp:127.0.0.1:5762" for SITL.
+3. Describe what you want. Before arming, mode changes or mission uploads, ask the assistant to restate what it is about to do.
 
 <details>
 <summary><strong>Claude Desktop, Codex and .mcp.json</strong></summary>
@@ -71,8 +68,8 @@ Project `.mcp.json` for Claude Code, or `%APPDATA%\Claude\claude_desktop_config.
 {
   "mcpServers": {
     "missionplanner": {
-      "command": "uv",
-      "args": ["--directory", "C:/path/to/missionplanner-mcp", "run", "missionplanner-mcp"]
+      "command": "uvx",
+      "args": ["missionplanner-mcp"]
     }
   }
 }
@@ -82,9 +79,23 @@ Codex `~/.codex/config.toml`. One log download call can take about 25 s, so rais
 
 ```toml
 [mcp_servers.missionplanner]
-command = "uv"
-args = ["--directory", 'C:\path\to\missionplanner-mcp', "run", "missionplanner-mcp"]
+command = "uvx"
+args = ["missionplanner-mcp"]
 tool_timeout_sec = 90
+```
+
+Use `uvx missionplanner-mcp@0.4.0` to pin a version, or `uv tool install missionplanner-mcp` to install it permanently and use `missionplanner-mcp` as the command.
+
+</details>
+
+<details>
+<summary><strong>Run from source</strong></summary>
+
+```powershell
+git clone https://github.com/3356153957/missionplanner-mcp.git
+cd missionplanner-mcp
+uv sync --locked
+claude mcp add missionplanner -- uv --directory C:\path\to\missionplanner-mcp run missionplanner-mcp
 ```
 
 </details>
