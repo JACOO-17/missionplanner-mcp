@@ -1,5 +1,6 @@
 import atexit
 import contextlib
+import math
 import os
 import sys
 import time
@@ -8,8 +9,10 @@ from typing import Annotated, Literal
 
 from pydantic import Field
 from mcp.server.fastmcp import FastMCP, Image
+import flightlog
 from flightlog import connected, directory, download, list_ports
 from analysis import summarize
+from diagnose import diagnose
 from live import Live
 from viewer import Viewer
 import logtools
@@ -274,6 +277,51 @@ def reboot_autopilot() -> dict:
 
 
 @mcp.tool()
+def preflight_check() -> dict:
+    """下水/起飞前自检：让飞控立即运行解锁前检查，收集所有 PreArm 失败原因，并解读传感器健康、GPS、EKF、
+    振动、电池、飞控供电和数传信号。ready_to_arm 为 true 表示飞控此刻允许解锁；problems 列出需要处理的项。"""
+    return current().preflight()
+
+
+@mcp.tool()
+def guided_goto(lat: Annotated[float | None, Field(ge=-90, le=90)] = None,
+                lon: Annotated[float | None, Field(ge=-180, le=180)] = None,
+                north_m: Annotated[float | None, Field(ge=-20000, le=20000)] = None,
+                east_m: Annotated[float | None, Field(ge=-20000, le=20000)] = None,
+                alt_m: Annotated[float, Field(ge=-100, le=10000, description="相对 Home 高度，船和车忽略")] = 0,
+                speed_ms: Annotated[float | None, Field(gt=0, le=100)] = None,
+                max_distance_m: Annotated[float, Field(gt=0, le=50000)] = 1000) -> dict:
+    """引导模式去一个点：给 lat/lon，或给相对当前位置的 north_m/east_m（如北 50 米）。不在 GUIDED 时先切换。
+    已解锁时载具会立即开过去，到点后原地保持（船会在点附近徘徊）。目标远于 max_distance_m 时拒绝。
+    返回 confirmed 表示飞控已回报同一目标点。之后可用 resume_mission 回到航线。"""
+    live = current()
+    if (lat is None) != (lon is None) or (north_m is None) != (east_m is None) or (lat is None) == (north_m is None):
+        raise ValueError("请二选一：同时给 lat 和 lon，或同时给 north_m 和 east_m。")
+    if lat is None:
+        here = live.position()
+        lat = here[0] + north_m / 111319.49
+        lon = here[1] + east_m / (111319.49 * math.cos(math.radians(here[0])))
+    out = live.guided_goto(lat, lon, alt_m, max_distance_m)
+    if speed_ms is not None and out.get("sent"):
+        out["speed"] = live.change_speed(speed_ms)
+    return out
+
+
+@mcp.tool()
+def change_speed(speed_ms: Annotated[float, Field(gt=0, le=100)]) -> dict:
+    """修改当前目标航速（m/s，MAV_CMD_DO_CHANGE_SPEED）。在 AUTO、GUIDED、RTL 等自动模式下生效，
+    AUTO 中会被后续航点里的 DO_CHANGE_SPEED 覆盖；永久修改巡航速度请改 CRUISE_SPEED（船/车）或 WPNAV_SPEED 等参数。"""
+    return current().change_speed(speed_ms)
+
+
+@mcp.tool()
+def resume_mission(seq: Annotated[int, Field(ge=1, le=65535, description="下一个要执行的航点序号，第 1 项是第一个真实航点")]) -> dict:
+    """回到航线：把下一个航点设为 seq，再切到 AUTO，从该航点继续执行。用于引导绕行后从指定航点接回任务。
+    已解锁时会立即开始执行。resumed 为 true 表示模式和当前航点都已确认。"""
+    return current().resume_mission(seq)
+
+
+@mcp.tool()
 def send_command(command: Annotated[str, Field(description="MAV_CMD 名称或编号，如 DO_SET_SERVO、PREFLIGHT_CALIBRATION")],
                  params: Annotated[list[Value], Field(max_length=7)] = []) -> dict:
     """发送任意 MAVLink COMMAND_LONG（最多 7 个参数）并返回飞控 ACK 结果。用于其他工具没覆盖的操作。"""
@@ -384,9 +432,9 @@ def save_mission_file(items: list[dict], path: LocalPath, mission_type: MissionT
 
 # ---------------- onboard logs ----------------
 @contextlib.contextmanager
-def board_for(port, baud):
+def board_for(port, baud, action="读取日志"):
     if port is None or (session and session.port == port):
-        with current().ftp() as board:
+        with current().ftp(action) as board:
             yield board
     else:
         if session:
@@ -414,6 +462,93 @@ def download_board_log(filename: Annotated[str, Field(pattern=r"^[0-9]{1,10}\.[b
     """
     with board_for(port, baud) as board:
         return download(board, filename, LOGS, seconds)
+
+
+# ---------------- onboard files (MAVFTP) ----------------
+RemotePath = Annotated[str, Field(min_length=1, max_length=200, description=(
+    "飞控上的路径，如 /APM/scripts/rudder.lua；只写文件名（如 rudder.lua）时放在 scripts 目录"))]
+FILE_LIMIT = 2 * 2**20
+TEXT_TYPES = {".lua", ".txt", ".param", ".parm", ".json", ".csv", ".log", ".cfg", ".waypoints", ".md"}
+
+
+@mcp.tool()
+def list_board_files(path: RemotePath | None = None, offset: Annotated[int, Field(ge=0, le=4294967295)] = 0,
+                     port: Port | None = None, baud: Baud = 57600) -> dict:
+    """列出飞控 SD 卡上的文件和目录（MAVFTP，须上锁）。不给 path 时列 Lua 脚本目录 /APM/scripts（SITL 为 scripts）；
+    / 为根目录，/APM 下有 LOGS、scripts 等。首次 offset 取 0，之后用 next_offset 翻页。"""
+    with board_for(port, baud, "访问飞控文件") as board:
+        if path is None:
+            folder = flightlog.find_dir(board, flightlog.SCRIPT_DIRS)
+            if folder is None:
+                return {"path": None, "entries": [], "next_offset": None,
+                        "note": "飞控上还没有 scripts 目录；用 make_board_dir 创建 /APM/scripts，或 SCR_ENABLE=1 后重启。"}
+        else:
+            folder = flightlog.remote_path(path)
+        return flightlog.list_dir(board, folder, offset)
+
+
+@mcp.tool()
+def download_board_file(path: RemotePath, save_path: LocalPath | None = None,
+                        seconds: Annotated[int, Field(ge=1, le=60)] = 25,
+                        port: Port | None = None, baud: Baud = 57600) -> dict:
+    """从飞控 SD 卡下载一个文件（最大 2 MB，须上锁），按飞控端 CRC32 校验后保存到本机。
+    Lua 脚本等文本文件同时在 text 中返回内容。日志请用 download_board_log。"""
+    with board_for(port, baud, "访问飞控文件") as board:
+        remote = flightlog.resolve(board, path)
+        data = flightlog.read_file(board, remote, seconds, FILE_LIMIT)
+    target = absolute(save_path) if save_path else DATA / "files" / Path(remote).name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    out = {"remote": remote, "path": str(target), "bytes": len(data), "crc32": f"{flightlog.crc_bytes(data):08x}"}
+    if Path(remote).suffix.lower() in TEXT_TYPES and len(data) <= 60000:
+        try:
+            out["text"] = data.decode("utf-8")
+        except UnicodeDecodeError:
+            pass
+    return out
+
+
+@mcp.tool()
+def upload_board_file(path: RemotePath, local_path: LocalPath | None = None,
+                      text: Annotated[str | None, Field(max_length=200000)] = None,
+                      seconds: Annotated[int, Field(ge=1, le=60)] = 30,
+                      port: Port | None = None, baud: Baud = 57600) -> dict:
+    """把本机文件（local_path）或直接给出的文本内容（text，如一段 Lua 脚本）写到飞控 SD 卡（须上锁），
+    同名文件会被覆盖，写完按飞控端 CRC32 核对。Lua 脚本需 SCR_ENABLE=1，上传后重启飞控或
+    send_command SCRIPTING [3]（重启脚本引擎）才会运行；用 get_live_messages 看脚本输出和报错。"""
+    if (local_path is None) == (text is None):
+        raise ValueError("local_path 和 text 二选一。")
+    data = absolute(local_path).read_bytes() if local_path else text.encode("utf-8")
+    if len(data) > FILE_LIMIT:
+        raise ValueError("文件超过 2 MB，请复制 SD 卡。")
+    with board_for(port, baud, "写入飞控文件") as board:
+        remote = flightlog.resolve(board, path)
+        result = flightlog.write_file(board, remote, data, seconds)
+    out = {"remote": remote, "bytes": len(data), **result}
+    if remote.lower().endswith(".lua") and session:
+        with session.cv:
+            enabled = session.params.get("SCR_ENABLE", (0, None))[1]
+        if not enabled:
+            out["note"] = "SCR_ENABLE 当前不是 1，脚本不会运行。设为 1 并重启飞控后生效。"
+    return out
+
+
+@mcp.tool()
+def delete_board_file(path: RemotePath, directory: bool = False,
+                      port: Port | None = None, baud: Baud = 57600) -> dict:
+    """删除飞控 SD 卡上的一个文件（须上锁，不可恢复）。directory=true 删除空目录。"""
+    with board_for(port, baud, "删除飞控文件") as board:
+        remote = flightlog.resolve(board, path)
+        flightlog.remove(board, remote, directory)
+    return {"deleted": remote}
+
+
+@mcp.tool()
+def make_board_dir(path: RemotePath, port: Port | None = None, baud: Baud = 57600) -> dict:
+    """在飞控 SD 卡上创建目录（须上锁），如 /APM/scripts。目录已存在时 created 为 false。"""
+    with board_for(port, baud, "写入飞控文件") as board:
+        remote = flightlog.remote_path(path)
+        return {"path": remote, "created": flightlog.make_dir(board, remote)}
 
 
 # ---------------- local log analysis ----------------
@@ -465,6 +600,14 @@ def plot_log_track(path: LocalPath):
     out = DATA / "plots" / f"{Path(path).stem}-track-{stamp()}.png"
     stats = logtools.plot_track(absolute(path), out)
     return [Image(path=out), {"path": str(out), **stats}]
+
+
+@mcp.tool()
+def diagnose_log(path: LocalPath) -> dict:
+    """日志自动诊断（类似 Mission Planner 的 Auto Analysis）：逐项检查振动与削顶、罗盘（磁场、偏移、电机电流干扰）、
+    GPS（定位丢失、跳点、星数、HDOP）、EKF 创新比、电池压降与内阻、飞控供电 Vcc、CPU 与主循环、错误码和失控保护。
+    每项给出 OK/WARN/FAIL/NA、一句结论和数值依据。"""
+    return diagnose(absolute(path))
 
 
 @mcp.tool()

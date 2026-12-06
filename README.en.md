@@ -19,7 +19,9 @@ Tuning means hunting through Mission Planner's parameter list and checking each 
 
 > Set CRUISE_SPEED to 2 and WP_RADIUS to 3, read them back, and explain what both do.
 > From here go 50 m north, then 50 m east, then return home at 1.5 m/s. Upload it.
-> Download the newest onboard log and plot GPS.Spd, BAT.Volt, BAT.Curr and the track.
+> Run a preflight check and tell me what still blocks arming.
+> There is an obstacle ahead: go 30 m north, then rejoin the mission at waypoint 3.
+> Download the newest onboard log, diagnose it, then plot GPS.Spd, BAT.Volt and the track.
 
 The screenshot and plots come from a real ArduRover SITL motorboat run at ArduPilot's CMAC test site. They contain no real vehicle data. The tool descriptions returned to the assistant are written in Chinese; assistants handle them fine in English conversations.
 
@@ -30,8 +32,12 @@ The screenshot and plots come from a real ArduRover SITL motorboat run at ArduPi
 - **Parameter files**: export, compare and import Mission Planner `.param` files. Import previews the diff first, backs up before writing and skips board-specific values such as sensor IDs.
 - **Mission planning**: upload and download missions, fences and rally points with read-back; Home and fence vertex counts are filled in; `.waypoints` files are supported.
 - **Control**: change mode, arm and disarm, reboot, or send any MAVLink command. Failures include the autopilot's own reason.
+- **Preflight check**: make the autopilot run its arming checks now, list every PreArm failure, and read out sensor health, GPS, EKF, vibration, power and telemetry radio signal.
+- **Guided control**: go to coordinates or "30 m north", change speed on the fly, then switch back to AUTO at a chosen waypoint.
+- **Onboard files**: browse, upload, download and delete SD card files over MAVFTP. Lua scripts can be written straight from text; every transfer is checked by CRC32.
 - **Onboard logs**: MAVFTP burst download with resume and a CRC32 check against the autopilot.
 - **Log review**: overview, field series with statistics, logged parameters, line plots and GPS track maps.
+- **Log diagnosis**: like Mission Planner's Auto Analysis, checks vibration, compass motor interference, GPS, EKF, battery sag, board power, CPU and failsafes, with a verdict and the numbers behind it.
 
 <p align="center"><img src="docs/track-demo.png" width="420" alt="GPS track of the SITL motorboat after an AUTO mission, coloured by speed with waypoints and mode changes"> <img src="docs/plot-demo.png" width="420" alt="Speed, voltage, current and servo output from the same log"></p>
 
@@ -111,8 +117,11 @@ Use `--model rover` for a ground rover. SITL exits when SERIAL0 disconnects, so 
 | Parameter files | `save_parameter_file` `compare_parameter_file` `apply_parameter_file` (preview by default) |
 | Missions | `upload_mission` `download_mission` `clear_mission` `set_current_waypoint` `save_mission_file` |
 | Control | `set_mode` `arm_disarm` `reboot_autopilot` `send_command` |
+| Preflight | `preflight_check` |
+| Guided control | `guided_goto` `change_speed` `resume_mission` |
+| Onboard files | `list_board_files` `download_board_file` `upload_board_file` `delete_board_file` `make_board_dir` |
 | Onboard logs | `list_board_logs` `download_board_log` |
-| Log review | `list_local_logs` `log_overview` `log_series` `log_parameters` `plot_log` `plot_log_track` `analyze_log` |
+| Log review | `list_local_logs` `log_overview` `log_series` `log_parameters` `plot_log` `plot_log_track` `diagnose_log` `analyze_log` |
 
 Mission items use command names such as `WAYPOINT`, `LOITER_TIME`, `DO_CHANGE_SPEED`, `RETURN_TO_LAUNCH` and `DO_SET_SERVO`; fences use `FENCE_POLYGON_VERTEX_INCLUSION` and `FENCE_CIRCLE_INCLUSION`, rally points `RALLY_POINT`; any other `MAV_CMD_*` works too. Log fields are written `MESSAGE.Field`, e.g. `GPS.Spd`, `RCOU.C3`, `XKF1[0].Roll`.
 
@@ -122,6 +131,9 @@ Parameter and log-field documentation is read from the official files Mission Pl
 
 - Parameter writes are refused while armed; mission uploads are refused while armed in AUTO. Onboard log access requires the vehicle to be disarmed.
 - Motors may respond as soon as `arm_disarm` arms. Remove propellers or disconnect motor power on the bench. Use `force=true` only when you explicitly ask for it.
+- When armed, `guided_goto` and `resume_mission` set the vehicle moving at once. Targets farther than `max_distance_m` (default 1000 m) are refused.
+- File access requires the vehicle to be disarmed. `delete_board_file` cannot be undone, and uploading to an existing name overwrites it. If a session is busy the tool resets MAVFTP sessions, which can interrupt a ground station's transfer in progress.
+- Diagnosis thresholds follow the ArduPilot docs and Mission Planner. Compass interference is estimated from how field strength changes with current, so it is a lower bound; measure it with compassmot for an exact figure.
 - Keep your client's per-call confirmation for this server; do not auto-approve it.
 - ArduPilot keeps logging for some seconds after disarming, and downloads during that time ask you to wait. Setting `LOG_FILE_DSRMROT=1` closes the log on disarm.
 - A 57600-baud radio downloads logs at a few KB/s. For large logs use USB or copy the SD card and run `log_overview` on the file.
@@ -135,6 +147,7 @@ missionplanner-mcp/
 └── downloads/                 change with MPMCP_DATA_DIR
     ├── 00000012-xxxxxxxx.BIN  onboard logs, named with their CRC32 (MPMCP_LOG_DIR)
     ├── params/                exported parameters and pre-import backups
+    ├── files/                 files downloaded from the autopilot
     └── plots/                 line plots and track maps
 ```
 
@@ -152,7 +165,7 @@ uv sync --locked
 uv run --locked python -m unittest -v
 ```
 
-`test_sitl.py` starts an ArduRover motorboat SITL and, using only MCP tool calls, goes through parameters, parameter files, missions/fences/rally points, arming and a real AUTO mission, log download and analysis, and a reboot with automatic reconnect. It takes one to two minutes and skips itself when no simulator is found. GitHub Actions runs the other tests.
+`test_sitl.py` starts an ArduRover motorboat SITL and, using only MCP tool calls, goes through parameters and parameter files; missions, fences and rally points; a preflight check, arming and a real AUTO mission with a guided detour that rejoins the route; a Lua script upload; log download, analysis and diagnosis; and finally a reboot, checking that the link reconnects, parameters resync and the script runs. It takes about two minutes and skips itself when no simulator is found. GitHub Actions runs the other tests.
 
 See [VALIDATION.md](VALIDATION.md) for what is covered and what is not. So far it has been fully exercised only on ArduRover SITL; real Pixhawk hardware, telemetry radios, Copter and Plane are untested.
 

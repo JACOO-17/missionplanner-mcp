@@ -1,4 +1,5 @@
 """Read ArduPilot SD logs over MAVFTP. The public file identifier is the SD filename."""
+import io
 import os
 import re
 import secrets
@@ -19,8 +20,15 @@ REMOTE = "/APM/LOGS"
 LOG_DIRS = (REMOTE, "logs")  # Pixhawk SD card first, then the SITL working directory
 LOG_NAME = re.compile(r"[0-9]{1,10}\.bin", re.I)
 DIALECT = mavutil.mavlink
-TERMINATE, LIST, OPEN, READ, CRC, BURST = 1, 3, 4, 5, 14, 15
+TERMINATE, RESET, LIST, OPEN, READ, CREATE, WRITE, REMOVE, MKDIR, RMDIR, CRC, BURST = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 15
 ACK, NAK, EOF = 128, 129, 6
+NO_SESSIONS, EXISTS, NOT_FOUND = 5, 8, 10
+OPERATIONS = {TERMINATE: "结束会话", RESET: "重置会话", LIST: "列目录", OPEN: "打开文件", READ: "读取",
+              CREATE: "创建文件", WRITE: "写入", REMOVE: "删除文件", MKDIR: "创建目录", RMDIR: "删除目录",
+              CRC: "计算 CRC", BURST: "连续读取"}
+ERRORS = {1: "失败", 2: "系统错误", 3: "数据长度无效", 4: "会话无效", 5: "没有空闲会话", 6: "已到文件末尾",
+          7: "飞控不支持该命令", 8: "文件已存在", 9: "文件受保护", 10: "文件或目录不存在"}
+SCRIPT_DIRS = ("/APM/scripts", "scripts")  # Pixhawk SD card, then the SITL working directory
 
 
 class TransferTimeout(TimeoutError):
@@ -30,7 +38,10 @@ class TransferTimeout(TimeoutError):
 class RemoteError(OSError):
     def __init__(self, opcode, data):
         self.code = data[0] if data else None
-        super().__init__(f"MAVFTP 操作 {opcode} 失败，错误码 {list(data)}")
+        detail = ERRORS.get(self.code, f"错误码 {list(data)}")
+        if self.code == 2 and len(data) > 1:
+            detail += f"（errno {data[1]}）"
+        super().__init__(f"MAVFTP {OPERATIONS.get(opcode, opcode)}失败：{detail}")
 
 
 class Board:
@@ -46,7 +57,18 @@ class Board:
         self.session = secrets.randbelow(255)
         self.seq = secrets.randbelow(60000)
 
-    def request(self, opcode, payload=b"", *, offset=0, count=0, timeout=1.2, tries=3):
+    def request(self, opcode, payload=b"", **kwargs):
+        try:
+            return self._request(opcode, payload, **kwargs)
+        except RemoteError as exc:
+            # Each tool call uses a fresh session ID; ArduPilot refuses it while an earlier session still
+            # holds its single file/directory slot. Reset the sessions once and retry.
+            if exc.code != NO_SESSIONS or opcode in (RESET, TERMINATE):
+                raise
+        self._request(RESET, tries=2)
+        return self._request(opcode, payload, **kwargs)
+
+    def _request(self, opcode, payload=b"", *, offset=0, count=0, timeout=1.2, tries=3):
         self.seq = (self.seq + 1) & 0xffff
         packet = HEADER.pack(self.seq, self.session, opcode, count or len(payload),
                              0, 0, 0, offset) + payload
@@ -138,15 +160,8 @@ def connected(port, baud):
 
 def find_log_dir(board):
     if board.log_dir is None:
-        for folder in LOG_DIRS:
-            try:
-                board.request(LIST, folder.encode(), offset=0)
-            except RemoteError as exc:
-                if exc.code != EOF:
-                    continue
-            board.log_dir = folder
-            break
-        else:
+        board.log_dir = find_dir(board, LOG_DIRS)
+        if board.log_dir is None:
             raise ValueError("飞控上没有找到 /APM/LOGS（SITL 为 logs），请确认已插 SD 卡并产生过日志。")
     return board.log_dir
 
@@ -194,29 +209,17 @@ def download(board, name, folder: Path, seconds):
         stale = [p for p in folder.glob(f"{Path(name).stem}-*.part") if p != partial]
         for old in stale:
             old.unlink(missing_ok=True)
-        response = board.request(OPEN, path)
+        response = open_session(board, OPEN, path)
         started = time.monotonic()
         try:
             size, = struct.unpack("<I", response)
             end = started + seconds
             with partial.open("ab") as out:
                 start = out.tell()
-                if not burst(board, out, size, end):
-                    while out.tell() < size and time.monotonic() < end:
-                        count = min(239, size-out.tell())
-                        try:
-                            data = board.request(READ, count=count, offset=out.tell())
-                        except TransferTimeout:
-                            break
-                        if len(data) != count:
-                            raise ValueError("文件长度在读取期间发生变化，请重新列出板载日志。")
-                        out.write(data)
+                read_into(board, out, size, end)
                 received = out.tell()
         finally:
-            try:
-                board.request(TERMINATE, tries=1)
-            except (TransferTimeout, RemoteError):
-                pass
+            close_session(board)
         rate = round((received - start) / 1024 / max(time.monotonic() - started, .001), 1)
         if received < size:
             out = {"complete": False, "bytes": received, "total_bytes": size, "rate_kib_s": rate,
@@ -231,12 +234,161 @@ def download(board, name, folder: Path, seconds):
         return {"complete": True, "bytes": size, "path": str(dest), "crc32": f"{crc:08x}", "rate_kib_s": rate}
 
 
+def open_session(board, opcode, path):
+    """Open a file for reading or writing. A file left open in this session by an interrupted transfer
+    makes ArduPilot answer a bare Fail; reset the sessions once and retry."""
+    try:
+        return board.request(opcode, path)
+    except RemoteError as exc:
+        if exc.code != 1:
+            raise
+    board.request(RESET, tries=2)
+    return board.request(opcode, path)
+
+
+def close_session(board):
+    # Right after a burst the autopilot may still be draining it; one lost reply would leave the file open.
+    try:
+        board.request(TERMINATE, tries=3)
+    except (TransferTimeout, RemoteError):
+        pass
+
+
+def read_into(board, out, size, end):
+    """Copy the open file from out.tell() to size: burst first, single blocks if burst is unsupported."""
+    if burst(board, out, size, end):
+        return
+    while out.tell() < size and time.monotonic() < end:
+        count = min(239, size-out.tell())
+        try:
+            data = board.request(READ, count=count, offset=out.tell())
+        except TransferTimeout:
+            break
+        if len(data) != count:
+            raise ValueError("文件长度在读取期间发生变化，请重新读取。")
+        out.write(data)
+
+
+def crc_bytes(data):
+    return zlib.crc32(data, 0xffffffff) ^ 0xffffffff
+
+
+def remote_path(path):
+    """Validate a path on the autopilot's filesystem; a bare file name goes to the scripts folder."""
+    path = path.strip().replace("\\", "/")
+    if not path or not path.isascii() or any(c < " " for c in path) or len(path) > 200:
+        raise ValueError("飞控路径须为不超过 200 字符的 ASCII 路径，如 /APM/scripts/rudder.lua。")
+    if ".." in path.split("/"):
+        raise ValueError("飞控路径不能包含 ..")
+    return path.rstrip("/") or "/"
+
+
+def find_dir(board, candidates):
+    for folder in candidates:
+        try:
+            board.request(LIST, folder.encode(), offset=0)
+            return folder
+        except RemoteError as exc:
+            if exc.code == EOF:
+                return folder
+    return None
+
+
+def resolve(board, path):
+    """'rudder.lua' -> '<scripts folder>/rudder.lua'; anything with a slash is used as given."""
+    path = remote_path(path)
+    if "/" in path:
+        return path
+    folder = find_dir(board, SCRIPT_DIRS)
+    if folder is None:
+        raise ValueError("飞控上没有 scripts 目录。先用 make_board_dir 创建 /APM/scripts（SITL 为 scripts），"
+                         "或把 SCR_ENABLE 设为 1 后重启，飞控会自动创建。")
+    return f"{folder}/{path}"
+
+
+def list_dir(board, path, offset=0):
+    try:
+        data = board.request(LIST, path.encode(), offset=offset)
+    except RemoteError as exc:
+        if exc.code == EOF:
+            return {"path": path, "entries": [], "next_offset": None}
+        raise
+    raw = [item for item in data.split(b"\0") if item]
+    entries = []
+    for item in raw:
+        kind, text = item[:1], item[1:].decode("ascii", "replace")
+        if kind == b"F":
+            name, _, size = text.partition("\t")
+            entries.append({"name": name, "type": "file", "size_bytes": int(size) if size.isdigit() else None})
+        elif kind == b"D" and text not in (".", ".."):
+            entries.append({"name": text, "type": "dir"})
+    return {"path": path, "entries": entries, "next_offset": offset + len(raw) if raw else None}
+
+
+def read_file(board, path, seconds, limit):
+    response = open_session(board, OPEN, path.encode())
+    try:
+        size, = struct.unpack("<I", response)
+        if size > limit:
+            raise ValueError(f"文件有 {size} 字节，超过 {limit} 字节上限；日志请用 download_board_log。")
+        out = io.BytesIO()
+        read_into(board, out, size, time.monotonic() + seconds)
+    finally:
+        close_session(board)
+    data = out.getvalue()
+    if len(data) < size:
+        raise TransferTimeout(f"{seconds} 秒内只读到 {len(data)}/{size} 字节，请调大 seconds 或改用 USB。")
+    if crc_bytes(data) != board.crc(path.encode()):
+        raise ValueError("读取的内容与飞控端 CRC32 不一致，请重试。")
+    return data
+
+
+def write_file(board, path, data, seconds):
+    """Create (or truncate) the file, write it block by block, then compare the autopilot's CRC32."""
+    end = time.monotonic() + seconds
+    open_session(board, CREATE, path.encode())
+    try:
+        for offset in range(0, len(data), 239):
+            if time.monotonic() > end:
+                raise TransferTimeout(f"{seconds} 秒内只写入 {offset}/{len(data)} 字节，飞控上的文件不完整，请重试。")
+            block = data[offset:offset+239]
+            board.request(WRITE, block, offset=offset)
+    finally:
+        close_session(board)
+    remote = board.crc(path.encode())
+    return {"verified": remote == crc_bytes(data), "crc32": f"{remote:08x}"}
+
+
+def remove(board, path, directory=False):
+    board.request(RMDIR if directory else REMOVE, path.encode())
+
+
+def make_dir(board, path):
+    try:
+        board.request(MKDIR, path.encode())
+        return True
+    except RemoteError as exc:
+        if exc.code == EXISTS:
+            return False
+        raise
+
+
 STILL_RECORDING = ("该日志在读取期间发生了变化，仍在记录。ArduPilot 上锁后还会继续记录十几秒，请等约 30 秒再下载；"
                    "若一直变化，把 LOG_FILE_DSRMROT 设为 1（上锁后关闭当前日志）再解锁上锁一次，或改下载上一个编号的日志。")
 
 
 def burst(board, out, size, end):
     """MAVFTP BurstReadFile: the vehicle streams consecutive blocks. Returns False if unsupported."""
+    board.reply_seq = None
+    try:
+        return _burst(board, out, size, end)
+    finally:
+        # Each burst reply advances the vehicle's sequence number. If the next request's number + 1 equals
+        # the last reply's, ArduPilot takes it for a retry and re-sends that stale reply instead.
+        board.seq = ((board.seq if board.reply_seq is None else board.reply_seq) + 8) & 0xffff
+
+
+def _burst(board, out, size, end):
     while out.tell() < size and time.monotonic() < end:
         board.seq = (board.seq + 1) & 0xffff
         offset = out.tell()
@@ -254,9 +406,10 @@ def burst(board, out, size, end):
                 check_disarmed(msg)
                 continue
             raw = bytes(msg.payload)
-            _, sid, reply, n, req, complete, _, pos = HEADER.unpack_from(raw)
+            seq, sid, reply, n, req, complete, _, pos = HEADER.unpack_from(raw)
             if sid != board.session or req != BURST:
                 continue
+            board.reply_seq = seq
             if reply == NAK:
                 code = raw[HEADER.size] if n else None
                 if code == EOF:

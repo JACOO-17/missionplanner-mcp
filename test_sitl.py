@@ -1,8 +1,9 @@
 """End-to-end against real ArduRover firmware running as SITL (Mission Planner's simulator binary).
 
 Skipped when ArduRover.exe is not found. Set MPMCP_SITL_EXE to point at it.
-Runs for a minute or two: it arms a simulated motorboat, drives a mission, downloads and plots the log,
-then reboots the autopilot and checks the session reconnects.
+Runs for two to three minutes: it runs the preflight check, arms a simulated motorboat, drives a mission
+with a guided detour, uploads a Lua script, downloads, plots and diagnoses the log, then reboots the
+autopilot and checks the session reconnects and the script runs.
 """
 import asyncio
 import json
@@ -40,6 +41,12 @@ def find_sitl():
 
 SITL = find_sitl()
 HOME = (-35.363261, 149.165230)  # ArduPilot's usual SITL location (CMAC, Canberra)
+LUA = """function update()
+  gcs:send_text(6, "hello from mpmcp lua")
+  return update, 2000
+end
+return update()
+"""
 
 
 @unittest.skipUnless(SITL, "ArduRover SITL not found; set MPMCP_SITL_EXE")
@@ -156,6 +163,14 @@ class SitlTests(unittest.TestCase):
                 return s.get("gps", {}).get("fix_type", 0) >= 3 and s.get("ekf_flags", 0) & 16
             await until(positioned, 120, 2)
 
+            async def ready():
+                result = await call("preflight_check")
+                return result if result["ready_to_arm"] else None
+            check = await until(ready, 60, 3)
+            self.assertEqual(check["problems"], [], check)
+            self.assertGreaterEqual(check["gps"]["fix_type"], 3)
+            self.assertIn("罗盘", [s["name"] for s in check["sensors"]])
+
             async def armed():
                 result = await call("arm_disarm", {"arm": True})
                 return result if result["armed"] else None
@@ -175,6 +190,23 @@ class SitlTests(unittest.TestCase):
             self.assertGreater(summary["gps"]["satellites"], 5)
             jump = await call("set_current_waypoint", {"seq": 4})
             self.assertTrue(jump["confirmed"], jump)
+
+            # ---- guided detour, then rejoin the mission ----
+            far = await client.call_tool("guided_goto", {"north_m": 5000, "east_m": 0})
+            self.assertTrue(far.isError)  # beyond max_distance_m
+            goto = await call("guided_goto", {"north_m": 40, "east_m": -20, "speed_ms": 2})
+            self.assertTrue(goto["confirmed"], goto)
+            self.assertEqual((goto["mode"], goto["speed"]["ack"]), ("GUIDED", "ACCEPTED"))
+
+            async def heading_there():
+                s = (await call("get_live_state"))["summary"]
+                nav = s.get("navigation", {})
+                return s if s["mode"] == "GUIDED" and nav.get("wp_dist_m", 999) < goto["distance_m"] - 5 else None
+            await until(heading_there, 40)
+            self.assertEqual((await call("change_speed", {"speed_ms": 3}))["ack"], "ACCEPTED")
+            back = await call("resume_mission", {"seq": 2})
+            self.assertTrue(back["resumed"], back)
+            self.assertEqual((await call("get_live_state"))["summary"]["mode"], "AUTO")
             refused = await client.call_tool("set_parameter", {"name": "CRUISE_SPEED", "value": 2})
             self.assertTrue(refused.isError)  # never write parameters while armed
             await call("set_mode", {"mode": "HOLD"})
@@ -183,6 +215,27 @@ class SitlTests(unittest.TestCase):
             self.assertTrue(any("Mission" in e["text"] or "航点" in e["text"] for e in events["events"]), events)
             ack = await call("send_command", {"command": "DO_SET_SERVO", "params": [5, 1500]})
             self.assertEqual(ack["ack"], "ACCEPTED")
+
+            # ---- onboard files: a Lua script that runs after the reboot below ----
+            empty = await call("list_board_files")
+            self.assertEqual(empty["entries"], [])  # SITL keeps scripts in its working directory
+            self.assertTrue((await call("make_board_dir", {"path": "scripts"}))["created"])
+            up = await call("upload_board_file", {"path": "hello.lua", "text": LUA})
+            self.assertEqual((up["remote"], up["verified"]), ("scripts/hello.lua", True))
+            self.assertIn("SCR_ENABLE", up["note"])
+            blob = work / "blob.bin"
+            blob.write_bytes(os.urandom(5000))
+            self.assertTrue((await call("upload_board_file", {"path": "scripts/blob.bin", "local_path": str(blob)}))["verified"])
+            files = await call("list_board_files", {"path": "scripts"})
+            self.assertEqual(sorted(e["name"] for e in files["entries"]), ["blob.bin", "hello.lua"])
+            got = await call("download_board_file", {"path": "hello.lua"})
+            self.assertEqual(got["text"], LUA)
+            copy = await call("download_board_file", {"path": "scripts/blob.bin", "save_path": str(work / "copy.bin")})
+            self.assertEqual(Path(copy["path"]).read_bytes(), blob.read_bytes())
+            self.assertEqual((await call("delete_board_file", {"path": "scripts/blob.bin"}))["deleted"], "scripts/blob.bin")
+            gone = await client.call_tool("download_board_file", {"path": "scripts/blob.bin"})
+            self.assertTrue(gone.isError)
+            self.assertTrue((await call("set_parameter", {"name": "SCR_ENABLE", "value": 1}))["verified"])
 
             # ---- onboard logs over the live link, then analysis ----
             await asyncio.sleep(3)
@@ -220,6 +273,12 @@ class SitlTests(unittest.TestCase):
             self.assertTrue(Path(stats["path"]).is_file())
             track, images = await call("plot_log_track", {"path": result["path"]})
             self.assertGreater(track["gps_points"], 10)
+            diagnosis = await call("diagnose_log", {"path": result["path"]})
+            self.assertEqual(len(diagnosis["checks"]), 8)
+            self.assertIn(diagnosis["overall"], ("OK", "WARN"), diagnosis)
+            by_name = {c["check"]: c for c in diagnosis["checks"]}
+            self.assertEqual(by_name["振动"]["status"], "OK")
+            self.assertEqual(by_name["GPS"]["status"], "OK")
             searched = await call("describe_parameters", {"search": "WP_RAD"})
             self.assertEqual([p["name"] for p in searched["parameters"]], ["WP_RADIUS"])
 
@@ -229,6 +288,14 @@ class SitlTests(unittest.TestCase):
             again = await until(lambda: self._complete(call), 90)
             self.assertTrue(again["online"])
             self.assertAlmostEqual((await call("read_parameter", {"name": "WP_RADIUS"}))["value"], 2.5, 5)
+
+            cursor = {"after": 0}
+
+            async def lua_running():
+                page = await call("get_live_messages", {"after": cursor["after"], "limit": 200})
+                cursor["after"] = page["cursor"]
+                return any("hello from mpmcp lua" in e["text"] for e in page["events"])
+            await until(lua_running, 30)
             self.assertTrue((await call("stop_live"))["stopped"])
 
     @staticmethod

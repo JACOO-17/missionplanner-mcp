@@ -19,7 +19,9 @@
 
 > 把 CRUISE_SPEED 改成 2，WP_RADIUS 改成 3，读回来核对，再告诉我这两个参数是什么意思。
 > 从当前位置往北 50 米、再往东 50 米，然后返航，限速 1.5 m/s，上传。
-> 下载最新的板载日志，画出 GPS.Spd、BAT.Volt、BAT.Curr 和航迹。
+> 下水前做一次自检，告诉我还有什么不能解锁。
+> 前面有障碍，先往北开 30 米，再从第 3 个航点接回航线。
+> 下载最新的板载日志，自动诊断一遍，再画出 GPS.Spd、BAT.Volt 和航迹。
 
 截图和下方图片来自 ArduRover SITL 模拟船的实际运行，位于 ArduPilot 的 CMAC 测试场，不含真实载具数据。
 
@@ -30,8 +32,12 @@
 - **参数文件**：导出、对比、导入 Mission Planner 的 `.param` 文件；导入先预览差异，写入前自动备份，默认跳过传感器 ID 等板卡专属参数。
 - **任务规划**：上传、下载航线、围栏和集结点，读回核对；自动补 Home 点和围栏顶点数；兼容 `.waypoints` 文件。
 - **控制**：切换模式、解锁上锁、重启，或发送任意 MAVLink 命令；失败时附带飞控给出的原因。
+- **自检**：让飞控立即运行解锁前检查，列出全部 PreArm 失败原因，并解读传感器健康、GPS、EKF、振动、供电和数传信号。
+- **引导控制**：按坐标或「往北 30 米」开到指定点，随时改航速，再从指定航点切回 AUTO 接上航线。
+- **飞控文件**：通过 MAVFTP 浏览、上传、下载、删除 SD 卡文件，Lua 脚本可直接以文本写入，按 CRC32 核对。
 - **板载日志**：MAVFTP burst 连续读取，可续传，按飞控端 CRC32 校验。
 - **看日志**：日志概览、字段曲线与统计、日志内参数、曲线图和 GPS 航迹图。
+- **日志诊断**：类似 Mission Planner 的 Auto Analysis，逐项检查振动、罗盘电机干扰、GPS、EKF、电池压降、飞控供电、CPU 和失控保护，给出结论和数值依据。
 
 <p align="center"><img src="docs/track-demo.png" width="420" alt="SITL 模拟船跑完 AUTO 航线后的 GPS 航迹，颜色表示航速，叠加任务航点和模式切换"> <img src="docs/plot-demo.png" width="420" alt="同一份日志的航速、电压、电流和舵机输出曲线"></p>
 
@@ -111,8 +117,11 @@ cd "$([Environment]::GetFolderPath('MyDocuments'))\Mission Planner\sitl"; .\Ardu
 | 参数文件 | `save_parameter_file` `compare_parameter_file` `apply_parameter_file`（默认仅预览） |
 | 任务 | `upload_mission` `download_mission` `clear_mission` `set_current_waypoint` `save_mission_file` |
 | 控制 | `set_mode` `arm_disarm` `reboot_autopilot` `send_command` |
+| 自检 | `preflight_check` |
+| 引导控制 | `guided_goto` `change_speed` `resume_mission` |
+| 飞控文件 | `list_board_files` `download_board_file` `upload_board_file` `delete_board_file` `make_board_dir` |
 | 板载日志 | `list_board_logs` `download_board_log` |
-| 看日志 | `list_local_logs` `log_overview` `log_series` `log_parameters` `plot_log` `plot_log_track` `analyze_log` |
+| 看日志 | `list_local_logs` `log_overview` `log_series` `log_parameters` `plot_log` `plot_log_track` `diagnose_log` `analyze_log` |
 
 航点用命令名描述，如 `WAYPOINT`、`LOITER_TIME`、`DO_CHANGE_SPEED`、`RETURN_TO_LAUNCH`、`DO_SET_SERVO`；围栏用 `FENCE_POLYGON_VERTEX_INCLUSION`、`FENCE_CIRCLE_INCLUSION`，集结点用 `RALLY_POINT`，其他 `MAV_CMD_*` 同样可用。日志字段写作 `消息.字段`，如 `GPS.Spd`、`RCOU.C3`、`XKF1[0].Roll`。
 
@@ -122,6 +131,9 @@ cd "$([Environment]::GetFolderPath('MyDocuments'))\Mission Planner\sitl"; .\Ardu
 
 - 飞控解锁时拒绝写参数；已解锁并在 AUTO 执行任务时拒绝上传航线。读写板载日志需先上锁。
 - `arm_disarm` 解锁后电机可能立即响应。台架调试请拆桨或断开动力电源；`force=true` 仅在你明确要求时使用。
+- 已解锁时 `guided_goto` 和 `resume_mission` 会让载具立即开动。目标点距当前位置超过 `max_distance_m`（默认 1000 米）时拒绝执行。
+- 读写飞控文件需先上锁。`delete_board_file` 删除后不可恢复，同名上传会直接覆盖。会话被占用时工具会重置 MAVFTP 会话，可能打断地面站同时进行的文件传输。
+- 日志诊断的阈值参考 ArduPilot 文档和 Mission Planner。罗盘干扰按磁场强度随电流的变化估算，是下限；准确数值请用 compassmot 测量。
 - 不要对本工具开启自动批准，保留客户端在调用工具前的确认。
 - ArduPilot 上锁后仍会记录十几秒日志，期间下载会提示等待。建议设置 `LOG_FILE_DSRMROT=1`，上锁即关闭当前日志。
 - 57600 波特率数传下载日志约每秒几 KB；大日志建议 USB 直连或复制 SD 卡后用 `log_overview` 分析。
@@ -135,6 +147,7 @@ missionplanner-mcp/
 └── downloads/                 MPMCP_DATA_DIR 可改
     ├── 00000012-xxxxxxxx.BIN  板载日志，文件名带 CRC32（MPMCP_LOG_DIR 可单独指定）
     ├── params/                导出的参数和导入前的自动备份
+    ├── files/                 从飞控下载的文件
     └── plots/                 曲线图和航迹图
 ```
 
@@ -152,7 +165,7 @@ uv sync --locked
 uv run --locked python -m unittest -v
 ```
 
-`test_sitl.py` 会自动启动 ArduRover 船模 SITL，只通过 MCP 工具调用完成参数、参数文件、航线/围栏/集结点、解锁并实际跑 AUTO 航线、下载与分析日志、重启后自动重连的全流程，约 1～2 分钟；找不到模拟器时自动跳过。GitHub Actions 运行其余测试。
+`test_sitl.py` 会自动启动 ArduRover 船模 SITL，只通过 MCP 工具调用完成全流程：参数与参数文件，航线、围栏和集结点，自检后解锁并实际跑 AUTO 航线，中途引导绕行再接回航线，上传 Lua 脚本，下载、分析和诊断日志，最后重启飞控，确认自动重连、参数重新同步、脚本开始运行。全程约 2 分钟，找不到模拟器时自动跳过。GitHub Actions 运行其余测试。
 
 测试覆盖范围和尚未验证的场景见 [验证范围](VALIDATION.md)。目前只在 ArduRover SITL 上完整验证；真实 Pixhawk、数传电台以及 Copter / Plane 尚未实测。
 

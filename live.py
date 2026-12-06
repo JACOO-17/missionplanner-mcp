@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from flightlog import DIALECT, Board, mavutil, open_link
+import health
 import mission as missions
 
 M = DIALECT
@@ -58,7 +59,7 @@ class Live:
         self.indices = {}
         self.count = 0
         self.version = 0
-        self.last_index = self.last_request = 0
+        self.last_index = self.last_request = self.last_list = 0
         self.gap_cursor = 0
         self.listeners = []
         self.thread.start()
@@ -115,7 +116,7 @@ class Live:
         self.indices.clear()
         self.params.clear()
         self.count = self.gap_cursor = 0
-        self.last_index = self.last_request = time.monotonic()
+        self.last_index = self.last_request = self.last_list = time.monotonic()
         self.link.mav.param_request_list_send(*self.target)
 
     def maintain(self, now):
@@ -125,15 +126,25 @@ class Live:
             if now-self.last_request >= 5:
                 self.refresh()
             return
-        if len(self.indices) == self.count:
+        missing = self.count - len(self.indices)
+        if not missing:
             return
+        if missing > 20 and now - self.last_list >= 10:
+            # The stream was cut short, e.g. the count changed mid-list when scripting added parameters
+            # after a reboot. Ask for the whole list again, keeping what already arrived.
+            self.link.mav.param_request_list_send(*self.target)
+            self.last_list = self.last_request = now
+            return
+        sent = 0
         for _ in range(self.count):
             index = self.gap_cursor % self.count
             self.gap_cursor = index + 1
             if index not in self.indices:
                 self.link.mav.param_request_read_send(*self.target, b"", index)
                 self.last_request = now
-                break
+                sent += 1
+                if sent == 10:
+                    break
 
     def run(self):
         try:
@@ -166,6 +177,11 @@ class Live:
             if kind != "HEARTBEAT" or src[1] != 1 or msg.autopilot != M.MAV_AUTOPILOT_ARDUPILOTMEGA:
                 return
             self.on_connect(src)
+        if kind == "RADIO_STATUS":  # SiK telemetry radios inject this under their own system ID
+            data = msg.to_dict()
+            data.pop("mavpackettype", None)
+            self.samples[kind] = (now, data)
+            return
         if src != self.target:
             return
         for types, inbox in self.listeners:
@@ -377,22 +393,115 @@ class Live:
     def modes(self):
         return mavutil.mode_mapping_byname(self.mav_type) or {}
 
+    def mode_name(self):
+        return (mavutil.mode_mapping_bynumber(self.mav_type) or {}).get(self.custom_mode)
+
     def set_mode(self, mode):
         with self.commands:
+            return self._set_mode(mode)
+
+    def _set_mode(self, mode):
+        self.require_link()
+        mapping = self.modes()
+        key = str(mode).upper()
+        if key not in mapping:
+            raise ValueError(f"该飞控不支持模式 {mode}，可用：{', '.join(mapping)}")
+        number = mapping[key]
+        mark = self.event_id
+        result = self.command(M.MAV_CMD_DO_SET_MODE, (M.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, number))
+        with self.cv:
+            self.cv.wait_for(lambda: self.error or self.custom_mode == number, timeout=3)
+        out = {"mode": key, "ack": result, "confirmed_by_heartbeat": self.custom_mode == number}
+        if not out["confirmed_by_heartbeat"]:
+            out["current_mode"] = self.mode_name()
+            out["recent_messages"] = self.since(mark)
+        return out
+
+    # ---------- guided control ----------
+    def position(self):
+        with self.cv:
+            pos = self.samples.get("GLOBAL_POSITION_INT", (0, {}))[1]
+            if not pos or (pos["lat"], pos["lon"]) == (0, 0):
+                raise ValueError("还没有有效定位，等 GPS 定位后再试。")
+            return pos["lat"] / 1e7, pos["lon"] / 1e7
+
+    def guided_goto(self, lat, lon, alt, max_distance):
+        """Switch to GUIDED if needed and send a position target; read the target back to confirm."""
+        with self.commands:
             self.require_link()
-            mapping = self.modes()
-            key = str(mode).upper()
-            if key not in mapping:
-                raise ValueError(f"该飞控不支持模式 {mode}，可用：{', '.join(mapping)}")
-            number = mapping[key]
+            here = self.position()
+            distance = missions.haversine(here, (lat, lon))
+            if distance > max_distance:
+                raise ValueError(f"目标距当前位置 {distance:.0f} m，超过 max_distance_m={max_distance:.0f}。"
+                                 "确认无误后调大 max_distance_m 再试。")
+            out = {"target": {"lat": lat, "lon": lon, "alt_m": alt}, "distance_m": round(distance, 1)}
+            if self.mode_name() != "GUIDED":
+                out["mode_change"] = self._set_mode("GUIDED")
+                if not out["mode_change"]["confirmed_by_heartbeat"]:
+                    out["sent"] = False
+                    return out
+            with self.listen("POSITION_TARGET_GLOBAL_INT") as inbox:
+                for _ in range(3):
+                    if self.vehicle() == "Plane":  # Plane takes guided targets as DO_REPOSITION
+                        self.send("command_int", *self.target, M.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+                                  M.MAV_CMD_DO_REPOSITION, 0, 0, -1, 0, 0, 0,
+                                  int(round(lat * 1e7)), int(round(lon * 1e7)), alt)
+                    else:
+                        self.send("set_position_target_global_int", 0, *self.target,
+                                  M.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, 0x0DF8,  # position only
+                                  int(round(lat * 1e7)), int(round(lon * 1e7)), alt, 0, 0, 0, 0, 0, 0, 0, 0)
+                    self.send("command_long", *self.target, M.MAV_CMD_REQUEST_MESSAGE, 0,
+                              M.MAVLINK_MSG_ID_POSITION_TARGET_GLOBAL_INT, 0, 0, 0, 0, 0, 0)
+                    echo = self.wait(inbox, lambda m: abs(m.lat_int / 1e7 - lat) < 2e-6
+                                     and abs(m.lon_int / 1e7 - lon) < 2e-6, 1.5)
+                    if echo:
+                        break
+            out.update(sent=True, mode=self.mode_name(), armed=self.armed, confirmed=bool(echo))
+            if not self.armed:
+                out["note"] = "目标已发送，但飞控未解锁，解锁后才会开始移动。"
+            elif not echo:
+                out["note"] = "飞控没有回报该目标点；用 get_live_state 看 navigation.wp_dist_m 是否接近 distance_m。"
+            return out
+
+    def change_speed(self, speed):
+        with self.commands:
+            self.require_link()
+            ack = self.command(M.MAV_CMD_DO_CHANGE_SPEED, (1, speed, -1, 0))
+            out = {"speed_ms": speed, "ack": ack, "mode": self.mode_name()}
+            if ack != "ACCEPTED":
+                out["note"] = "只在 AUTO、GUIDED、RTL 等自动模式下生效，请先切换模式；AUTO 中切航点后可能被航线里的 DO_CHANGE_SPEED 覆盖。"
+            return out
+
+    def resume_mission(self, seq):
+        """Set the next waypoint, then AUTO: the 'go around, then rejoin the route' workflow."""
+        with self.commands:
+            self.require_link()
+            total = self.samples.get("MISSION_CURRENT", (0, {}))[1].get("total")
+            if total and seq >= total:
+                raise ValueError(f"航线只有 {total} 项（含 Home），seq 应小于 {total}。")
+            out = {"set_current": self._mission_set_current(seq)}
+            out["mode_change"] = self._set_mode("AUTO")
+            out["current_seq"] = self.samples.get("MISSION_CURRENT", (0, {}))[1].get("seq")
+            out["resumed"] = out["mode_change"]["confirmed_by_heartbeat"] and out["current_seq"] == seq
+            return out
+
+    # ---------- preflight ----------
+    def preflight(self):
+        """Ask the autopilot to run its arming checks, collect the PreArm reasons and decode sensor health."""
+        with self.commands:
+            self.require_link()
             mark = self.event_id
-            result = self.command(M.MAV_CMD_DO_SET_MODE, (M.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, number))
+            out = {"armed": self.armed}
+            if not self.armed:
+                out["ack"] = self.command(M.MAV_CMD_RUN_PREARM_CHECKS)
+                time.sleep(2)  # reasons arrive as STATUSTEXT after the ACK; SYS_STATUS refreshes at 2 Hz
             with self.cv:
-                self.cv.wait_for(lambda: self.error or self.custom_mode == number, timeout=3)
-            out = {"mode": key, "ack": result, "confirmed_by_heartbeat": self.custom_mode == number}
-            if not out["confirmed_by_heartbeat"]:
-                out["current_mode"] = mavutil.mode_mapping_bynumber(self.mav_type).get(self.custom_mode)
-                out["recent_messages"] = self.since(mark)
+                reasons = [e["text"] for e in self.events if e["id"] > mark and e["text"].lower().startswith(("prearm", "arm"))]
+                out.update(health.report(self.samples, time.monotonic()))
+            out["prearm_failures"] = list(dict.fromkeys(reasons))
+            if not self.armed:
+                out["ready_to_arm"] = bool(out.get("ack") == "ACCEPTED" and not reasons and out.get("prearm_check_passed") is not False)
+            out["problems"] = [*out["prearm_failures"], *out.pop("issues")]
             return out
 
     def since(self, mark):
@@ -497,14 +606,17 @@ class Live:
 
     def mission_set_current(self, seq):
         with self.commands:
-            self.require_link()
-            current = lambda: self.samples.get("MISSION_CURRENT", (0, {}))[1].get("seq")
-            for _ in range(3):
-                self.send("mission_set_current", *self.target, seq)
-                with self.cv:
-                    if self.cv.wait_for(lambda: self.error or current() == seq, timeout=2):
-                        break
-            return {"requested": seq, "current": current(), "confirmed": current() == seq}
+            return self._mission_set_current(seq)
+
+    def _mission_set_current(self, seq):
+        self.require_link()
+        current = lambda: self.samples.get("MISSION_CURRENT", (0, {}))[1].get("seq")
+        for _ in range(3):
+            self.send("mission_set_current", *self.target, seq)
+            with self.cv:
+                if self.cv.wait_for(lambda: self.error or current() == seq, timeout=2):
+                    break
+        return {"requested": seq, "current": current(), "confirmed": current() == seq}
 
     def home(self):
         with self.cv:
@@ -518,9 +630,9 @@ class Live:
 
     # ---------- FTP over the live link ----------
     @contextmanager
-    def ftp(self):
+    def ftp(self, action="读取日志"):
         with self.commands, self.listen("FILE_TRANSFER_PROTOCOL", "HEARTBEAT") as inbox:
-            self.require_disarmed("读取日志")
+            self.require_disarmed(action)
 
             def recv(timeout):
                 try:
