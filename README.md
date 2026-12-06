@@ -1,14 +1,14 @@
-<!-- mcp-name: io.github.3356153957/missionplanner-mcp -->
+<!-- mcp-name: io.github.JACOO-17/missionplanner-mcp -->
 
 <h1 align="center">Mission Planner MCP</h1>
 
 <p align="center">让 AI 助手像 Mission Planner 一样操作 ArduPilot 飞控。</p>
 
-<p align="center"><strong>简体中文</strong> · <a href="https://github.com/3356153957/missionplanner-mcp/blob/main/README.en.md">English</a></p>
+<p align="center"><strong>简体中文</strong> · <a href="https://github.com/JACOO-17/missionplanner-mcp/blob/main/README.en.md">English</a></p>
 
 <p align="center">
-  <a href="https://github.com/3356153957/missionplanner-mcp/actions/workflows/ci.yml"><img src="https://github.com/3356153957/missionplanner-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/3356153957/missionplanner-mcp/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-1E5AA8" alt="GPL-3.0"></a>
+  <a href="https://github.com/JACOO-17/missionplanner-mcp/actions/workflows/ci.yml"><img src="https://github.com/JACOO-17/missionplanner-mcp/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/JACOO-17/missionplanner-mcp/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-1E5AA8" alt="GPL-3.0"></a>
   <a href="https://pypi.org/project/missionplanner-mcp/"><img src="https://img.shields.io/pypi/v/missionplanner-mcp?color=3775A9" alt="PyPI"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB" alt="Python 3.11+"></a>
   <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-stdio-6E56CF" alt="MCP stdio"></a>
@@ -16,7 +16,7 @@
 
 <p align="center"><a href="#快速开始">快速开始</a> · <a href="#工具一览">工具一览</a> · <a href="#使用须知">使用须知</a> · <a href="#开发与测试">开发与测试</a></p>
 
-<p align="center"><img src="https://raw.githubusercontent.com/3356153957/missionplanner-mcp/main/docs/live-monitor-demo.png" width="760" alt="实时监视页：AUTO 模式下的航行状态、飞控消息和全部参数表，数据来自 SITL 模拟船"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/JACOO-17/missionplanner-mcp/main/docs/live-monitor-demo.png" width="760" alt="实时监视页：AUTO 模式下的航行状态、飞控消息和全部参数表，数据来自 SITL 模拟船"></p>
 
 调参数要在 Mission Planner 的参数表里一个个找，改完还要逐个核对；看日志要打开日志浏览器挑字段画图。Mission Planner MCP 把这些地面站操作做成 [MCP](https://modelcontextprotocol.io) 工具，Claude、Codex 等 AI 助手可以直接通过 MAVLink 连接飞控，用一句话完成：
 
@@ -42,7 +42,7 @@
 - **看日志**：日志概览、字段曲线与统计、日志内参数、曲线图和 GPS 航迹图。
 - **日志诊断**：类似 Mission Planner 的 Auto Analysis，逐项检查振动、罗盘电机干扰、GPS、EKF、电池压降、飞控供电、CPU 和失控保护，给出结论和数值依据。
 
-<p align="center"><img src="https://raw.githubusercontent.com/3356153957/missionplanner-mcp/main/docs/track-demo.png" width="420" alt="SITL 模拟船跑完 AUTO 航线后的 GPS 航迹，颜色表示航速，叠加任务航点和模式切换"> <img src="https://raw.githubusercontent.com/3356153957/missionplanner-mcp/main/docs/plot-demo.png" width="420" alt="同一份日志的航速、电压、电流和舵机输出曲线"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/JACOO-17/missionplanner-mcp/main/docs/track-demo.png" width="420" alt="SITL 模拟船跑完 AUTO 航线后的 GPS 航迹，颜色表示航速，叠加任务航点和模式切换"> <img src="https://raw.githubusercontent.com/JACOO-17/missionplanner-mcp/main/docs/plot-demo.png" width="420" alt="同一份日志的航速、电压、电流和舵机输出曲线"></p>
 
 ## 快速开始
 
@@ -84,7 +84,7 @@ args = ["missionplanner-mcp"]
 tool_timeout_sec = 90
 ```
 
-`uvx missionplanner-mcp@0.4.0` 可固定版本；`uv tool install missionplanner-mcp` 可长期安装，之后命令直接写 `missionplanner-mcp`。
+`uvx missionplanner-mcp@0.4.1` 可固定版本；`uv tool install missionplanner-mcp` 可长期安装，之后命令直接写 `missionplanner-mcp`。
 
 </details>
 
@@ -92,7 +92,7 @@ tool_timeout_sec = 90
 <summary><strong>从源码运行</strong></summary>
 
 ```powershell
-git clone https://github.com/3356153957/missionplanner-mcp.git
+git clone https://github.com/JACOO-17/missionplanner-mcp.git
 cd missionplanner-mcp
 uv sync --locked
 claude mcp add missionplanner -- uv --directory C:\path\to\missionplanner-mcp run missionplanner-mcp
@@ -178,10 +178,10 @@ uv build
 
 `test_sitl.py` 会自动启动 ArduRover 船模 SITL，只通过 MCP 工具调用完成全流程：参数与参数文件，航线、围栏和集结点，自检后解锁并实际跑 AUTO 航线，中途引导绕行再接回航线，上传 Lua 脚本，下载、分析和诊断日志，最后重启飞控，确认自动重连、参数重新同步、脚本开始运行。全程约 2 分钟，找不到模拟器时自动跳过。GitHub Actions 运行其余测试。
 
-测试覆盖范围和尚未验证的场景见 [验证范围](https://github.com/3356153957/missionplanner-mcp/blob/main/VALIDATION.md)。目前只在 ArduRover SITL 上完整验证；真实 Pixhawk、数传电台以及 Copter / Plane 尚未实测。
+测试覆盖范围和尚未验证的场景见 [验证范围](https://github.com/JACOO-17/missionplanner-mcp/blob/main/VALIDATION.md)。目前只在 ArduRover SITL 上完整验证；真实 Pixhawk、数传电台以及 Copter / Plane 尚未实测。
 
 ## 致谢与许可
 
-基于 [pymavlink](https://github.com/ArduPilot/pymavlink) 和 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)。文件格式与交互参考 [Mission Planner](https://github.com/ArduPilot/MissionPlanner)，代码独立编写。依赖与来源见 [第三方说明](https://github.com/3356153957/missionplanner-mcp/blob/main/THIRD_PARTY.md)。
+基于 [pymavlink](https://github.com/ArduPilot/pymavlink) 和 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)。文件格式与交互参考 [Mission Planner](https://github.com/ArduPilot/MissionPlanner)，代码独立编写。依赖与来源见 [第三方说明](https://github.com/JACOO-17/missionplanner-mcp/blob/main/THIRD_PARTY.md)。
 
-源码采用 [GPL-3.0](https://github.com/3356153957/missionplanner-mcp/blob/main/LICENSE)。本项目与 ArduPilot、Mission Planner 无隶属关系。
+源码采用 [GPL-3.0](https://github.com/JACOO-17/missionplanner-mcp/blob/main/LICENSE)。本项目与 ArduPilot、Mission Planner 无隶属关系。

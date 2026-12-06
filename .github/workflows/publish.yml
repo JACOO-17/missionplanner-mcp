@@ -2,7 +2,7 @@ name: Publish to PyPI
 
 # Runs when a version tag such as v0.4.0 is pushed. PyPI must first list this repository and
 # workflow (publish.yml, environment pypi) as a trusted publisher; no token is stored here.
-# After PyPI, the server is listed in the MCP Registry as io.github.3356153957/missionplanner-mcp,
+# After PyPI, the server is listed in the MCP Registry as io.github.JACOO-17/missionplanner-mcp,
 # again through GitHub OIDC. The registry checks the mcp-name line at the top of README.md.
 on:
   push:

@@ -1,12 +1,12 @@
 [project]
 name = "missionplanner-mcp"
-version = "0.4.0"
+version = "0.4.1"
 description = "MCP server that gives AI assistants Mission Planner-style control of ArduPilot vehicles: telemetry, parameters, missions, guided control, preflight checks, onboard files and DataFlash log diagnosis"
 readme = "README.md"
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-authors = [{ name = "3356153957" }]
+authors = [{ name = "JACOO-17" }]
 keywords = ["mcp", "mcp-server", "ardupilot", "mavlink", "mission-planner", "ground-control-station", "drone", "usv"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -33,10 +33,10 @@ dependencies = [
 missionplanner-mcp = "missionplanner_mcp.server:main"
 
 [project.urls]
-Homepage = "https://github.com/3356153957/missionplanner-mcp"
-Documentation = "https://github.com/3356153957/missionplanner-mcp#readme"
-Issues = "https://github.com/3356153957/missionplanner-mcp/issues"
-Changelog = "https://github.com/3356153957/missionplanner-mcp/releases"
+Homepage = "https://github.com/JACOO-17/missionplanner-mcp"
+Documentation = "https://github.com/JACOO-17/missionplanner-mcp#readme"
+Issues = "https://github.com/JACOO-17/missionplanner-mcp/issues"
+Changelog = "https://github.com/JACOO-17/missionplanner-mcp/releases"
 
 [build-system]
 requires = ["hatchling>=1.27,<2"]
