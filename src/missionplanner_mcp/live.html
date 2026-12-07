@@ -1,9 +1,14 @@
 <!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ArduPilot 实时监视</title><style>
-*{box-sizing:border-box}body{margin:0;background:#f2f5f6;color:#182e38;font:16px system-ui,sans-serif}main{max-width:1080px;margin:auto;padding:24px}header,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between}h1{font-size:26px}h2{font-size:18px}section,details{background:#fff;border:1px solid #d2dcdf;border-radius:8px;padding:16px;margin:14px 0}#metrics{font-size:19px;line-height:1.8}pre{overflow:auto;max-height:350px}#events{max-height:240px;overflow:auto;white-space:pre-wrap}table{width:100%;border-collapse:collapse}td,th{text-align:left;border-bottom:1px solid #eee;padding:5px}input,button{font:inherit;padding:6px}nav{margin-bottom:12px}small{color:#47616b}</style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f6;color:#182e38;font:16px system-ui,sans-serif}main{max-width:1080px;margin:auto;padding:24px}header,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between}h1{font-size:26px}h2{font-size:18px}section,details{background:#fff;border:1px solid #d2dcdf;border-radius:8px;padding:16px;margin:14px 0}#metrics{font-size:19px;line-height:1.8}pre{overflow:auto;max-height:350px}#events{max-height:240px;overflow:auto;white-space:pre-wrap}table{width:100%;border-collapse:collapse}td,th{text-align:left;border-bottom:1px solid #eee;padding:5px}input,button{font:inherit;padding:6px}nav{margin-bottom:12px}small{color:#47616b}
+#map{display:block;width:100%;height:440px;border-radius:6px;background:#e4ecee;cursor:grab;touch-action:none}#map:active{cursor:grabbing}.legend{display:flex;gap:16px;flex-wrap:wrap;margin-top:8px;font-size:14px;color:#47616b}.legend i{display:inline-block;width:18px;height:3px;vertical-align:middle;margin-right:5px}</style>
 <main><header><h1>ArduPilot 实时监视</h1><strong id="link"></strong></header>
 <section><h2>航行状态</h2><div id="metrics"></div><small id="ages"></small></section>
+<section><h2>地图</h2><nav><button id="fit">显示全部</button><label><input type="checkbox" id="follow" checked> 跟随载具</label>
+<label><input type="checkbox" id="tiles"> 在线底图（OpenStreetMap，会把所在区域的图块请求发给 OSM 服务器）</label></nav>
+<canvas id="map" aria-label="载具位置、航迹和航线地图"></canvas>
+<div class="legend"><span><i style="background:#1f6fb2"></i>航迹</span><span><i style="background:#e07a10"></i>航线</span><span>H Home</span><span id="attr"></span></div></section>
 <section><h2>飞控消息</h2><div id="events" role="log"></div></section>
 <section><h2>全部参数</h2><nav><input id="search" placeholder="按参数名筛选" aria-label="按参数名筛选"><button id="prev">上一页</button><button id="next">下一页</button><small id="count"></small></nav>
 <table><thead><tr><th>索引</th><th>参数</th><th>当前值</th><th>MAV 类型</th></tr></thead><tbody></tbody></table></section>
@@ -12,12 +17,52 @@
 const el=id=>document.getElementById(id);let offset=0,cursor=0,next=null;
 el('prev').onclick=()=>offset=Math.max(0,offset-60);el('next').onclick=()=>{if(next!==null)offset=next};el('search').oninput=()=>offset=0;
 const levels=['紧急','警报','严重','错误','警告','注意','信息','调试'];
+
+// ---- map: Web Mercator in "world pixels" at zoom z (256 * 2^z across the globe) ----
+const canvas=el('map'),ctx=canvas.getContext('2d');const map={track:[],trackNext:0,mission:[],vehicle:null,home:null,target:null,heading:null,view:null,tiles:{}};
+const world=z=>256*2**z;
+const project=(lat,lon,z)=>{const s=Math.sin(lat*Math.PI/180);return[(lon+180)/360*world(z),(.5-Math.log((1+s)/(1-s))/(4*Math.PI))*world(z)]};
+const toScreen=(lat,lon)=>{const v=map.view,[x,y]=project(lat,lon,v.z),[cx,cy]=project(v.lat,v.lon,v.z);return[x-cx+canvas.clientWidth/2,y-cy+canvas.clientHeight/2]};
+const fromScreen=(sx,sy)=>{const v=map.view,[cx,cy]=project(v.lat,v.lon,v.z),x=cx+sx-canvas.clientWidth/2,y=cy+sy-canvas.clientHeight/2;const n=Math.PI-2*Math.PI*y/world(v.z);return[180/Math.PI*Math.atan(Math.sinh(n)),x/world(v.z)*360-180]};
+el('tiles').checked=localStorage.getItem('mpmcp-tiles')==='1';el('tiles').onchange=()=>{localStorage.setItem('mpmcp-tiles',el('tiles').checked?'1':'0');draw()};
+function points(){return[...map.track,...map.mission.map(m=>[m.lat,m.lon]),...(map.vehicle?[map.vehicle]:[]),...(map.home?[map.home]:[])]}
+function fit(){const p=points();if(!p.length)return;const w=canvas.clientWidth-60,h=canvas.clientHeight-60;let z=19;
+ while(z>2){const xy=p.map(q=>project(q[0],q[1],z)),dx=Math.max(...xy.map(a=>a[0]))-Math.min(...xy.map(a=>a[0])),dy=Math.max(...xy.map(a=>a[1]))-Math.min(...xy.map(a=>a[1]));if(dx<=w&&dy<=h)break;z--}
+ const lats=p.map(q=>q[0]),lons=p.map(q=>q[1]);map.view={lat:(Math.min(...lats)+Math.max(...lats))/2,lon:(Math.min(...lons)+Math.max(...lons))/2,z};draw()}
+el('fit').onclick=()=>{el('follow').checked=false;fit()};
+function tile(z,x,y){const n=2**z,key=z+'/'+((x%n)+n)%n+'/'+y;let img=map.tiles[key];if(!img){img=new Image();img.referrerPolicy='origin';img.onload=draw;img.src='https://tile.openstreetmap.org/'+key+'.png';map.tiles[key]=img;
+ const keys=Object.keys(map.tiles);if(keys.length>400)for(const k of keys.slice(0,100))delete map.tiles[k]}return img}
+function line(pts,color,width,dash){if(pts.length<2)return;ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=width;ctx.setLineDash(dash||[]);pts.forEach((p,i)=>{const[x,y]=toScreen(p[0],p[1]);i?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke();ctx.setLineDash([])}
+function draw(){const w=canvas.clientWidth,h=canvas.clientHeight,dpr=devicePixelRatio||1;if(canvas.width!==Math.round(w*dpr)){canvas.width=Math.round(w*dpr);canvas.height=Math.round(h*dpr)}
+ ctx.setTransform(dpr,0,0,dpr,0,0);ctx.fillStyle='#e4ecee';ctx.fillRect(0,0,w,h);const v=map.view;
+ if(!v){ctx.fillStyle='#47616b';ctx.font='15px system-ui';ctx.fillText('等待定位或航线数据…',20,30);return}
+ if(el('tiles').checked){const zi=Math.max(0,Math.min(19,Math.round(v.z))),k=2**(v.z-zi),[cx,cy]=project(v.lat,v.lon,zi),size=256*k;
+  const x0=Math.floor((cx-w/2/k)/256),x1=Math.floor((cx+w/2/k)/256),y0=Math.max(0,Math.floor((cy-h/2/k)/256)),y1=Math.min(2**zi-1,Math.floor((cy+h/2/k)/256));
+  for(let x=x0;x<=x1;x++)for(let y=y0;y<=y1;y++){const img=tile(zi,x,y);if(img.complete&&img.naturalWidth)ctx.drawImage(img,(x*256-cx)*k+w/2,(y*256-cy)*k+h/2,size+.5,size+.5)}
+  el('attr').textContent='底图 © OpenStreetMap contributors'}else el('attr').textContent='底图关闭（离线），只画航迹和航线';
+ line(map.mission.map(m=>[m.lat,m.lon]),'#e07a10',2.5,[8,5]);line(map.track,'#1f6fb2',2.5);
+ ctx.font='12px system-ui';for(const m of map.mission){const[x,y]=toScreen(m.lat,m.lon),cur=m.seq===map.target;ctx.beginPath();ctx.arc(x,y,cur?8:6,0,7);ctx.fillStyle=cur?'#c0392b':'#e07a10';ctx.fill();ctx.fillStyle='#fff';ctx.textAlign='center';ctx.fillText(m.seq,x,y+4)}
+ if(map.home){const[x,y]=toScreen(...map.home);ctx.beginPath();ctx.arc(x,y,9,0,7);ctx.fillStyle='#2e7d32';ctx.fill();ctx.fillStyle='#fff';ctx.textAlign='center';ctx.font='bold 12px system-ui';ctx.fillText('H',x,y+4)}
+ if(map.vehicle){const[x,y]=toScreen(...map.vehicle);ctx.save();ctx.translate(x,y);ctx.rotate((map.heading||0)*Math.PI/180);ctx.beginPath();ctx.moveTo(0,-14);ctx.lineTo(9,10);ctx.lineTo(0,5);ctx.lineTo(-9,10);ctx.closePath();ctx.fillStyle=map.heading==null?'#7a8a90':'#d0021b';ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.fill();ctx.stroke();ctx.restore()}
+ const mpp=156543.03392*Math.cos(v.lat*Math.PI/180)/2**v.z,nice=[1,2,5,10,20,50,100,200,500,1000,2000,5000,10000,20000,50000].find(n=>n/mpp>=80)||50000,px=nice/mpp;
+ ctx.fillStyle='#182e38';ctx.fillRect(16,h-18,px,3);ctx.textAlign='left';ctx.font='12px system-ui';ctx.fillText(nice>=1000?nice/1000+' km':nice+' m',16,h-24)}
+let drag=null;canvas.onpointerdown=e=>{if(!map.view)return;drag=[e.offsetX,e.offsetY];canvas.setPointerCapture(e.pointerId)};
+canvas.onpointermove=e=>{if(!drag)return;const[lat,lon]=fromScreen(canvas.clientWidth/2-(e.offsetX-drag[0]),canvas.clientHeight/2-(e.offsetY-drag[1]));map.view.lat=lat;map.view.lon=lon;drag=[e.offsetX,e.offsetY];el('follow').checked=false;draw()};
+canvas.onpointerup=()=>drag=null;
+canvas.onwheel=e=>{if(!map.view)return;e.preventDefault();const before=fromScreen(e.offsetX,e.offsetY);map.view.z=Math.max(2,Math.min(20,map.view.z-Math.sign(e.deltaY)*.5));const after=fromScreen(e.offsetX,e.offsetY);map.view.lat+=before[0]-after[0];map.view.lon+=before[1]-after[1];draw()};
+addEventListener('resize',draw);
+function updateMap(m,s){if(m.track_reset)map.track=[];map.track.push(...m.track);map.trackNext=m.track_next;if(map.track.length>5000)map.track.splice(0,map.track.length-5000);
+ if(m.mission)map.mission=m.mission;const sum=s.summary,home=s.telemetry.HOME_POSITION;map.vehicle=sum.lat!=null&&(sum.lat||sum.lon)?[sum.lat,sum.lon]:null;map.heading=sum.heading_deg;map.target=sum.mission_current_seq;
+ map.home=home&&(home.latitude||home.longitude)?[home.latitude/1e7,home.longitude/1e7]:null;
+ if(!map.view){if(points().length)fit()}else if(el('follow').checked&&map.vehicle){map.view.lat=map.vehicle[0];map.view.lon=map.vehicle[1]}draw()}
+
 async function tick(){try{
- const q=new URLSearchParams({offset,after:cursor,search:el('search').value});const r=await fetch('state?'+q);if(!r.ok)throw Error(r.status);
- const {state:s,events:e,table:t}=await r.json();const d=s.telemetry,h=d.HEARTBEAT,g=d.GPS_RAW_INT,v=d.VFR_HUD,b=d.SYS_STATUS;
+ const q=new URLSearchParams({offset,after:cursor,search:el('search').value,track:map.trackNext});const r=await fetch('state?'+q);if(!r.ok)throw Error(r.status);
+ const {state:s,events:e,table:t,map:m}=await r.json();const d=s.telemetry,h=d.HEARTBEAT,g=d.GPS_RAW_INT,v=d.VFR_HUD,b=d.SYS_STATUS;
  el('link').textContent=s.port+' · '+(s.online?'在线':'心跳超时 / 等待连接');
  el('metrics').textContent=[h?.mode??'模式未知',h?(h.armed?'已解锁':'已上锁'):'锁定状态未知','GPS '+(g?.fix_type??'—')+' / '+(g?.satellites_visible===255?'—':g?.satellites_visible??'—')+' 星','航速 '+(v?.groundspeed?.toFixed(2)??'—')+' m/s','电压 '+(b&&b.voltage_battery!==65535?(b.voltage_battery/1000).toFixed(2):'—')+' V'].join('　');
  el('ages').textContent=['心跳','GPS','速度','电源'].map((n,i)=>n+' '+([h,g,v,b][i]?.age_s??'—')+' s 前').join('　');
+ updateMap(m,s);
  const box=el('events');for(const item of e.events){const row=document.createElement('div');row.textContent=item.utc+'  '+levels[item.severity]+'  '+item.text;box.prepend(row)}while(box.children.length>160)box.lastChild.remove();cursor=e.cursor;
  el('count').textContent='已收 '+t.received+' / '+t.expected+' · 匹配 '+t.matched+' · 第 '+(Math.floor(offset/60)+1)+' 页';el('prev').disabled=offset===0;next=t.next_offset;el('next').disabled=next===null;
  const tbody=document.querySelector('tbody');tbody.replaceChildren();for(const p of t.rows){const tr=tbody.insertRow();for(const cell of [p.index,p.name,p.value,p.type])tr.insertCell().textContent=cell??'—'}

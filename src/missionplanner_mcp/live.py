@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from .flightlog import DIALECT, Board, mavutil, open_link
+from . import calibration
 from . import health
 from . import mission as missions
 
@@ -21,6 +22,15 @@ TELEMETRY = {"GPS_RAW_INT", "SYS_STATUS", "VFR_HUD", "ATTITUDE", "MISSION_CURREN
 VEHICLES = {1: "Plane", 2: "Copter", 3: "Copter", 4: "Heli", 5: "Tracker", 7: "Blimp", 10: "Rover", 11: "Rover",
             12: "Sub", 13: "Copter", 14: "Copter", 15: "Copter", 16: "Plane", 19: "Plane", 20: "Plane",
             21: "Plane", 22: "Plane", 23: "Plane", 24: "Plane", 25: "Plane", 29: "Copter"}
+# Stream groups a ground station asks for: ext status, rc, position, extra1-3 (raw sensors and controller left off).
+STREAMS = (2, 3, 6, 10, 11, 12)
+# Message whose arrival rate shows each group's rate.
+RATE_PROBES = {"EXT_STAT": "SYS_STATUS", "RC_CHAN": "RC_CHANNELS", "POSITION": "GLOBAL_POSITION_INT",
+               "EXTRA1": "ATTITUDE", "EXTRA2": "VFR_HUD", "EXTRA3": "SYSTEM_TIME"}
+# SERVOn_FUNCTION values worth naming in test results
+SERVO_FUNCTIONS = {0: "Disabled", 1: "RCPassThru", 26: "GroundSteering", 70: "Throttle", 73: "ThrottleLeft",
+                   74: "ThrottleRight", 89: "Mainsail", **{33 + i: f"Motor{i + 1}" for i in range(8)},
+                   **{51 + i: f"RCIN{i + 1}" for i in range(16)}, 94: "Script1"}
 ACK_RESULTS = {v: e.name.removeprefix("MAV_RESULT_") for v, e in M.enums["MAV_RESULT"].items()}
 MISSION_RESULTS = {v: e.name.removeprefix("MAV_MISSION_") for v, e in M.enums["MAV_MISSION_RESULT"].items()}
 
@@ -38,8 +48,17 @@ def finite(v):
 
 
 class Live:
-    def __init__(self, port, baud):
+    def __init__(self, port, baud, tlog=None):
         self.link = open_link(port, baud)
+        self.tlog = self.logfile = None
+        if tlog:
+            # Telemetry log like Mission Planner's .tlog: 8-byte big-endian microsecond timestamp + packet,
+            # for what arrives and what this side sends. pymavlink's own logfile skips UDP links.
+            tlog.parent.mkdir(parents=True, exist_ok=True)
+            self.logfile = open(tlog, "wb")
+            self.link.mav.set_send_callback(self.record)
+            self.tlog = tlog
+        self.last_flush = time.monotonic()
         self.port = port
         self.baud = baud
         self.target = None
@@ -62,12 +81,29 @@ class Live:
         self.last_index = self.last_request = self.last_list = 0
         self.gap_cursor = 0
         self.listeners = []
+        self.stream_hz = None   # set by set_telemetry_rate; None keeps the 2 Hz default (and leaves udpin links alone)
+        self.intervals = {}     # message id -> interval in microseconds, re-sent after every reconnect
+        self.magcal = {}        # compass id -> latest MAG_CAL_PROGRESS / MAG_CAL_REPORT
+        self.rccal = None       # RC input ranges while an RC calibration runs
+        self.track = deque(maxlen=5000)  # (n, lat, lon) breadcrumbs for the map, one every metre or more
+        self.track_total = 0
+        self.route = None       # last mission read from or written to the vehicle, for the map
         self.thread.start()
 
     def close(self):
         self.stop.set()
         self.thread.join()
+        if self.logfile:
+            self.logfile.close()
         self.link.close()
+
+    def record(self, msg):
+        log = self.logfile
+        if log and msg.get_type() != "BAD_DATA":
+            try:
+                log.write(struct.pack(">Q", int(time.time() * 1e6) & ~3) + msg.get_msgbuf())
+            except ValueError:  # closed by stop_live while a tool was still sending
+                pass
 
     def fresh(self):
         return bool(self.hb and not self.error and time.monotonic() - self.hb < 5)
@@ -152,8 +188,13 @@ class Live:
                 msg = self.link.recv_match(blocking=True, timeout=.15)
                 with self.cv:
                     if msg:
+                        self.record(msg)
                         self.consume(msg)
-                    self.maintain(time.monotonic())
+                    now = time.monotonic()
+                    self.maintain(now)
+                    if self.logfile and now - self.last_flush > 2:
+                        self.logfile.flush()  # keep the tlog useful if the process is killed
+                        self.last_flush = now
                     self.cv.notify_all()
         except Exception as exc:
             with self.cv:
@@ -163,9 +204,11 @@ class Live:
     def on_connect(self, src):
         self.target = src
         self.refresh()
-        if not self.port.startswith("udpin:"):
-            for group in (2, 3, 6, 10, 11, 12):  # ext status, rc, position, extra1-3
-                self.link.mav.request_data_stream_send(*src, group, 2, 1)
+        if self.stream_hz or not self.port.startswith("udpin:"):
+            for group in STREAMS:
+                self.link.mav.request_data_stream_send(*src, group, self.stream_hz or 2, 1)
+        for message, interval in self.intervals.items():
+            self.link.mav.command_long_send(*src, M.MAV_CMD_SET_MESSAGE_INTERVAL, 0, message, interval, 0, 0, 0, 0, 0)
         for message in (M.MAVLINK_MSG_ID_AUTOPILOT_VERSION, M.MAVLINK_MSG_ID_HOME_POSITION):
             self.link.mav.command_long_send(*src, M.MAV_CMD_REQUEST_MESSAGE, 0, message, 0, 0, 0, 0, 0, 0)
 
@@ -200,6 +243,10 @@ class Live:
                                         "vehicle_type": msg.type})
         elif kind == "STATUSTEXT":
             self.event(msg.severity, msg.text, getattr(msg, "id", 0), getattr(msg, "chunk_seq", 0))
+        elif kind == "MAG_CAL_PROGRESS":
+            self.magcal.setdefault(msg.compass_id, {})["progress"] = calibration.mag_progress(msg)
+        elif kind == "MAG_CAL_REPORT":
+            self.magcal.setdefault(msg.compass_id, {})["report"] = calibration.mag_report(msg)
         elif kind == "MISSION_ITEM_REACHED":
             self.event(6, f"到达航点 {msg.seq}", 0, 0)
         elif kind == "PARAM_VALUE":
@@ -215,6 +262,13 @@ class Live:
                     self.last_index = now
                 self.indices[msg.param_index] = name
         elif kind in TELEMETRY:
+            if kind == "RC_CHANNELS" and self.rccal is not None:
+                calibration.rc_update(self.rccal, msg)
+            elif kind == "GLOBAL_POSITION_INT" and (msg.lat, msg.lon) != (0, 0):
+                here = (msg.lat / 1e7, msg.lon / 1e7)
+                if not self.track or missions.haversine(self.track[-1][1:], here) >= 1:
+                    self.track_total += 1
+                    self.track.append((self.track_total, *here))
             data = msg.to_dict()
             data.pop("mavpackettype", None)
             if kind == "AUTOPILOT_VERSION":
@@ -284,6 +338,13 @@ class Live:
             else:
                 out["age_s"] = {k: round(now-ts, 2) for k, (ts, _) in self.samples.items()}
             return out
+
+    def map_state(self, after):
+        """Track points newer than `after` (the page keeps the rest) and the cached mission."""
+        with self.cv:
+            return {"track": [[round(lat, 7), round(lon, 7)] for n, lat, lon in self.track if n > after],
+                    "track_next": self.track_total, "track_reset": bool(self.track) and after < self.track[0][0] - 1,
+                    "mission": self.route}
 
     def messages(self, after, severity, limit):
         with self.cv:
@@ -417,6 +478,174 @@ class Live:
             out["recent_messages"] = self.since(mark)
         return out
 
+    # ---------- telemetry rates ----------
+    def set_rates(self, hz, messages):
+        """Request stream groups at hz and single messages at their own rate; remembered across reconnects.
+        messages: {MAVLINK_NAME: Hz}, 0 stops one, a negative rate returns it to the autopilot's default."""
+        ids = {}
+        for name, rate in messages.items():
+            mid = getattr(M, "MAVLINK_MSG_ID_" + name.upper(), None)
+            if mid is None:
+                raise ValueError(f"未知 MAVLink 消息名 {name}，如 ATTITUDE、GLOBAL_POSITION_INT、RC_CHANNELS。")
+            ids[name.upper()] = (mid, -1 if rate == 0 else 0 if rate < 0 else int(round(1e6 / rate)))
+        with self.commands:
+            self.require_link()
+            out = {}
+            if hz is not None:
+                with self.cv:
+                    for group in STREAMS:
+                        self.link.mav.request_data_stream_send(*self.target, group, hz, 1)
+                    self.stream_hz = hz
+                out["stream_hz"] = hz
+            acks = {}
+            for name, (mid, interval) in ids.items():
+                acks[name] = self.command(M.MAV_CMD_SET_MESSAGE_INTERVAL, (mid, interval))
+                if interval:
+                    self.intervals[mid] = interval
+                else:
+                    self.intervals.pop(mid, None)
+            if acks:
+                out["message_acks"] = acks
+        time.sleep(.6)  # let the new rates settle before counting
+        probes = sorted(set(RATE_PROBES.values()) | set(ids))
+        with self.listen(*probes) as inbox:
+            time.sleep(3)
+        counts = {}
+        while not inbox.empty():
+            kind = inbox.get().get_type()
+            counts[kind] = counts.get(kind, 0) + 1
+        out["measured_hz"] = {k: round(counts.get(k, 0) / 3, 1) for k in probes}
+        return out
+
+    # ---------- motor and servo tests ----------
+    def outputs(self, msg=None):
+        data = msg.to_dict() if msg else self.samples.get("SERVO_OUTPUT_RAW", (0, {}))[1]
+        return {ch: data[f"servo{ch}_raw"] for ch in range(1, 17) if data.get(f"servo{ch}_raw")}
+
+    def function_of(self, channel):
+        value = self.params.get(f"SERVO{channel}_FUNCTION", (0, None))[1]
+        return None if value is None else SERVO_FUNCTIONS.get(int(value), int(value))
+
+    def watch_outputs(self, inbox, before, seconds):
+        """Largest departure of each output channel from its value before the test."""
+        peak, end = {}, time.monotonic() + seconds
+        while (msg := self.wait(inbox, lambda m: True, end - time.monotonic())) is not None:
+            for ch, pwm in self.outputs(msg).items():
+                if ch in before and abs(pwm - before[ch]) > abs(peak.get(ch, before[ch]) - before[ch]):
+                    peak[ch] = pwm
+        with self.cv:
+            return {ch: {"function": self.function_of(ch), "before": before[ch], "peak": pwm}
+                    for ch, pwm in sorted(peak.items()) if abs(pwm - before[ch]) >= 20}
+
+    def motor_test(self, motor, throttle_type, value, seconds):
+        with self.commands:
+            self.require_disarmed("做电机测试")
+            with self.cv:
+                before = self.outputs()
+            mark = self.event_id
+            with self.listen("SERVO_OUTPUT_RAW") as inbox:
+                ack = self.command(M.MAV_CMD_DO_MOTOR_TEST, (motor, throttle_type, value, seconds, 0, 0))
+                moved = self.watch_outputs(inbox, before, seconds + 1) if ack == "ACCEPTED" else {}
+            out = {"motor": motor, "ack": ack, "outputs_moved": moved}
+            if ack != "ACCEPTED":
+                time.sleep(.3)
+                out["recent_messages"] = self.since(mark)
+            elif not before:
+                out["note"] = "没有收到 SERVO_OUTPUT_RAW，无法核对输出；请先 set_telemetry_rate 提高速率。"
+            elif not moved:
+                out["note"] = "飞控接受了命令但没有输出变化：该电机序号在当前车架上可能不存在（如单推船的左右差速）。"
+            return out
+
+    def servo_test(self, channel, pwm, hold):
+        with self.commands:
+            self.require_link()
+            with self.cv:
+                before = self.outputs()
+                function = self.function_of(channel)
+            mark = self.event_id
+            with self.listen("SERVO_OUTPUT_RAW") as inbox:
+                ack = self.command(M.MAV_CMD_DO_SET_SERVO, (channel, pwm))
+                seen = self.wait(inbox, lambda m: abs(self.outputs(m).get(channel, 0) - pwm) <= 2, 2)                     if ack == "ACCEPTED" else None
+            out = {"channel": channel, "function": function, "pwm": pwm, "ack": ack,
+                   "before": before.get(channel), "confirmed": bool(seen)}
+            if ack != "ACCEPTED":
+                time.sleep(.3)
+                out["recent_messages"] = self.since(mark)
+                out["note"] = "DO_SET_SERVO 只能控制 SERVOn_FUNCTION 为 0（Disabled）或 RCIN 直通的通道；推进器和舵请用 motor_test。"
+            elif hold is not None and before.get(channel):
+                time.sleep(hold)
+                out["restored"] = self.command(M.MAV_CMD_DO_SET_SERVO, (channel, before[channel]))
+            return out
+
+    # ---------- calibration ----------
+    def compass_cal(self, action, mask, autosave):
+        with self.commands:
+            if action == "start":
+                self.require_disarmed("校准罗盘")
+                with self.cv:
+                    self.magcal.clear()
+                ack = self.command(M.MAV_CMD_DO_START_MAG_CAL, (mask, 0, int(autosave), 0, 0))
+                return {"ack": ack, "note": "开始采样：把飞控（装在船上就把整船）缓慢绕各个轴翻转，每 10 秒左右用 "
+                                            "action=status 查看进度，直到 100%。船太大无法翻转时用 action=fixed_yaw。"}
+            self.require_link()
+            if action == "status":
+                with self.cv:
+                    compasses = {k: dict(v) for k, v in self.magcal.items()}
+                    offs_max = self.params.get("COMPASS_OFFS_MAX", (0, None))[1]
+                return calibration.mag_summary(compasses, offs_max)
+            command = {"accept": M.MAV_CMD_DO_ACCEPT_MAG_CAL, "cancel": M.MAV_CMD_DO_CANCEL_MAG_CAL}[action]
+            out = {"action": action, "ack": self.command(command, (mask,))}
+            # ArduPilot flags "Compass calibrated requires reboot" once a calibration has started, even if cancelled.
+            out["note"] = "重启飞控后才能解锁并使用新偏移。" if action == "accept" else                 "已取消；ArduPilot 开始过校准后会要求重启才能解锁（Compass calibrated requires reboot）。"
+            return out
+
+    def compass_fixed_yaw(self, yaw, mask, lat, lon):
+        """Large-vehicle calibration: the autopilot learns offsets from one known true heading and the
+        expected field at this location (MAV_CMD_FIXED_MAG_CAL_YAW)."""
+        with self.commands:
+            self.require_disarmed("校准罗盘")
+            names = [f"COMPASS_OFS{s}_{a}" for s in ("", "2", "3") for a in "XYZ"]
+            with self.cv:
+                names = [n for n in names if n in self.params]
+                before = {n: self.params[n][1] for n in names}
+            mark = self.event_id
+            ack = self.command(M.MAV_CMD_FIXED_MAG_CAL_YAW, (yaw, mask, lat, lon), timeout=6)
+            time.sleep(.5)
+            after = {}
+            with self.cv:
+                for n in names:
+                    after[n] = round(self.read(n)[0], 2)
+            out = {"ack": ack, "yaw_deg": yaw, "offsets_before": {n: round(v, 2) for n, v in before.items()},
+                   "offsets_after": after}
+            if ack == "ACCEPTED":
+                out["note"] = "已按该航向写入罗盘偏移，重启飞控后生效；之后对照 GPS 航迹或已知方位核对航向。"
+            else:
+                out["recent_messages"] = self.since(mark)
+                out["note"] = "需要 3D GPS 定位（或给 lat/lon），且航向必须是船头真实朝向（真北，非磁北）。"
+            return out
+
+    def rc_cal(self, action):
+        with self.commands:
+            self.require_link()
+            if action == "start":
+                self.require_disarmed("校准遥控器")
+                with self.cv:
+                    self.rccal = {"min": {}, "max": {}, "last": {}, "chancount": None}
+                ack = self.command(M.MAV_CMD_SET_MESSAGE_INTERVAL, (M.MAVLINK_MSG_ID_RC_CHANNELS, 100000))
+                return {"recording": True, "rc_channels_10hz": ack,
+                        "note": "把每个摇杆、旋钮和开关推到两头各一次，然后摇杆回中、开关拨回常用位置，"
+                                "再用 action=status 预览，确认后 action=apply 写入。"}
+            if self.rccal is None:
+                raise ValueError("遥控器校准还没开始，请先 action=start。")
+            if action == "cancel":
+                with self.cv:
+                    self.rccal = None
+                return {"recording": False, "rc_channels_rate": self.command(
+                    M.MAV_CMD_SET_MESSAGE_INTERVAL, (M.MAVLINK_MSG_ID_RC_CHANNELS, self.intervals.get(M.MAVLINK_MSG_ID_RC_CHANNELS, 0)))}
+            with self.cv:
+                params = {n: v[1] for n, v in self.params.items() if n.startswith(("RC", "RCMAP_"))}
+                return calibration.rc_proposals(self.rccal, params, self.vehicle()), self.rccal["chancount"]
+
     # ---------- guided control ----------
     def position(self):
         with self.cv:
@@ -533,12 +762,12 @@ class Live:
             return {"command": cmd, "ack": self.command(cmd, params)}
 
     # ---------- missions ----------
-    def mission_download(self, kind):
+    def mission_download(self, kind, tries=3):
         mtype = missions.TYPES[kind]
         with self.commands, self.listen("MISSION_COUNT", "MISSION_ITEM_INT", "MISSION_ITEM") as inbox:
             self.require_link()
             count = None
-            for _ in range(3):
+            for _ in range(tries):
                 self.send("mission_request_list", *self.target, mtype)
                 reply = self.wait(inbox, lambda m: m.get_type() == "MISSION_COUNT"
                                   and getattr(m, "mission_type", 0) == mtype, 2)
@@ -559,6 +788,11 @@ class Live:
                 else:
                     raise TimeoutError(f"第 {seq} 个航点读取超时。")
             self.send("mission_ack", *self.target, M.MAV_MISSION_ACCEPTED, mtype)
+            if kind == "mission":
+                with self.cv:
+                    self.route = [{"seq": i["seq"], "lat": i["lat"], "lon": i["lon"], "command": i["command"]}
+                                  for i in items if i["seq"] > 0 and (i["lat"], i["lon"]) != (0, 0)
+                                  and i["command"].startswith("NAV_") and i["command"] in missions.POSITIONAL]
             return items
 
     def mission_upload(self, kind, items):
@@ -601,6 +835,9 @@ class Live:
                 self.send("mission_clear_all", *self.target, mtype)
                 ack = self.wait(inbox, lambda m: getattr(m, "mission_type", 0) == mtype, 2)
                 if ack:
+                    if kind == "mission" and ack.type == M.MAV_MISSION_ACCEPTED:
+                        with self.cv:
+                            self.route = []
                     return {"result": MISSION_RESULTS.get(ack.type, str(ack.type))}
             raise TimeoutError("飞控未确认清除。")
 

@@ -1,8 +1,10 @@
 """Exercise stdio MCP, the local viewer and real MAVLink frames on loopback."""
 import asyncio
 import json
+import os
 import socket
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -59,7 +61,8 @@ class LiveProtocolTests(unittest.TestCase):
                 radio.mav.param_value_send(name.encode(), params[name], 9 if row == 0 else 4, 2, row)
 
         async def exercise():
-            spec = StdioServerParameters(command=sys.executable, args=["-m", "missionplanner_mcp"])
+            env = {**os.environ, "MPMCP_DATA_DIR": data}
+            spec = StdioServerParameters(command=sys.executable, args=["-m", "missionplanner_mcp"], env=env)
             async with stdio_client(spec) as pipes, ClientSession(*pipes) as client:
                 await client.initialize()
 
@@ -96,10 +99,25 @@ class LiveProtocolTests(unittest.TestCase):
                 blocked = await client.call_tool("set_parameter", {"name":"TEST_GAIN","value":0})
                 self.assertTrue(blocked.isError)
                 self.assertEqual(writes, ["TEST_GAIN","TEST_MODE"])
-                self.assertTrue((await call("stop_live"))["stopped"])
+                stopped = await call("stop_live")
+                self.assertTrue(stopped["stopped"])
+                # The session was recorded as a telemetry log that the log tools can read back.
+                tlog = stopped["tlog"]["path"]
+                self.assertEqual(tlog, start["tlog"])
+                logs = (await client.call_tool("list_local_logs", {})).structuredContent["result"]
+                self.assertEqual([(l["path"], l["format"]) for l in logs], [(tlog, "tlog")])
+                seen = await call("log_overview", {"path": tlog})
+                self.assertEqual(seen["format"], "tlog")
+                self.assertIn("Test warning", [m["text"] for m in seen["messages"]])
+                self.assertEqual(seen["parameter_records"], 2)
+                self.assertEqual(seen["events"][0]["event"], "ARMED")
+                self.assertNotIn("PARAM_SET", seen["message_types"])  # sent by this side, kept out of vehicle data
+                with open(tlog, "rb") as handle:
+                    self.assertIn(b"TEST_GAIN", handle.read())
 
         thread = threading.Thread(target=air, daemon=True)
         thread.start()
+        data = tempfile.mkdtemp(prefix="mpmcp-live-")
         try:
             asyncio.run(exercise())
         finally:

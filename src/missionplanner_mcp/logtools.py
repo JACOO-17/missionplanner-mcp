@@ -13,6 +13,7 @@ from pathlib import Path
 from pymavlink import DFReader, mavutil
 
 from . import mission as missions
+from . import tlog
 
 MP_DATA = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Mission Planner"
 # Vehicle -> (flight mode names, Mission Planner log field documentation file)
@@ -34,7 +35,8 @@ def open_log(path):
     if not path.is_absolute():
         raise ValueError("请输入日志文件的绝对路径。")
     if not path.is_file() or path.suffix.lower() != ".bin":
-        raise ValueError("请选择本地 .BIN 日志文件（.tlog 请用 analyze_log）。")
+        raise ValueError("请选择本地 .BIN 日志文件（.tlog 支持 log_overview、log_series、log_parameters、plot_log、"
+                         "plot_log_track；自动诊断需要 .BIN 的高频数据）。")
     with path.open("rb") as handle:
         if handle.read(2) != b"\xa3\x95":
             raise ValueError("缺少 DataFlash 文件头。")
@@ -100,6 +102,8 @@ def first_time(log):
 
 
 def overview(path):
+    if tlog.is_tlog(path):
+        return tlog.overview(path)
     with reading(path) as log:
         counts = types_present(log)
         vehicle = vehicle_of(log)
@@ -176,7 +180,10 @@ def overview(path):
 
 
 def series(path, names, start_s=None, end_s=None, max_points=200):
-    """names like GPS.Spd, BAT.Volt, RCOU.C3, XKF1[0].Roll (instance in brackets)."""
+    """names like GPS.Spd, BAT.Volt, RCOU.C3, XKF1[0].Roll (instance in brackets); for a .tlog, GPS_RAW_INT.lat."""
+    if tlog.is_tlog(path):
+        data, docs = tlog.series(path, names, start_s, end_s)
+        return condense(data, docs, max_points), data
     wanted = {}
     for name in names:
         match = SERIES.match(name)
@@ -213,10 +220,16 @@ def series(path, names, start_s=None, end_s=None, max_points=200):
                     value = getattr(msg, f)
                     if isinstance(value, (int, float)) and math.isfinite(value):
                         data[f"{m}{'' if i is None else f'[{i}]'}.{f}"].append((rel, float(value)))
+    docs = {key: docs.get(key.split("[")[0].split(".")[0], {}).get("fields", {}).get(key.split(".")[-1], {})
+            for key in data}
+    return condense(data, docs, max_points), data
+
+
+def condense(data, docs, max_points):
+    """Per-field statistics plus at most max_points evenly spaced samples."""
     out = {}
     for key, points in data.items():
-        m, f = key.split("[")[0].split(".")[0], key.split(".")[-1]
-        doc = docs.get(m, {}).get("fields", {}).get(f, {})
+        doc = docs.get(key) or {}
         values = [v for _, v in points]
         stride = max(1, math.ceil(len(points) / max_points))
         out[key] = {"units": doc.get("units"), "description": doc.get("description"), "count": len(points),
@@ -224,10 +237,12 @@ def series(path, names, start_s=None, end_s=None, max_points=200):
                     "mean": round(sum(values) / len(values), 4) if values else None,
                     "first": values[0] if values else None, "last": values[-1] if values else None,
                     "points": [[round(t, 2), round(v, 5)] for t, v in points[::stride]]}
-    return out, data
+    return out
 
 
 def parameters(path, search=""):
+    if tlog.is_tlog(path):
+        return tlog.parameters(path, search)
     values = {}
     with reading(path) as log:
         while (msg := log.recv_match(type="PARM")) is not None:
@@ -261,10 +276,7 @@ def plot(path, names, out_path: Path, start_s=None, end_s=None):
     return {k: {x: v for x, v in info.items() if x != "points"} for k, info in summary.items()}
 
 
-def plot_track(path, out_path: Path):
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+def bin_track(path):
     points, waypoints, modes = [], [], []
     with reading(path) as log:
         vehicle = vehicle_of(log)
@@ -277,6 +289,14 @@ def plot_track(path, out_path: Path):
                 waypoints.append((msg.CNum, msg.Lng, msg.Lat))
             elif kind == "MODE" and points:
                 modes.append((points[-1][0], points[-1][1], mode_name(vehicle, msg.Mode)))
+    return points, waypoints, modes
+
+
+def plot_track(path, out_path: Path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    points, waypoints, modes = tlog.track(path) if tlog.is_tlog(path) else bin_track(path)
     if not points:
         raise ValueError("日志里没有 3D 定位的 GPS 记录，无法画航迹。")
     fig, ax = plt.subplots(figsize=(9, 8))

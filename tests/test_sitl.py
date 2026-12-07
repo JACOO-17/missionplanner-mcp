@@ -1,9 +1,11 @@
 """End-to-end against real ArduRover firmware running as SITL (Mission Planner's simulator binary).
 
 Skipped when ArduRover.exe is not found. Set MPMCP_SITL_EXE to point at it.
-Runs for two to three minutes: it runs the preflight check, arms a simulated motorboat, drives a mission
-with a guided detour, uploads a Lua script, downloads, plots and diagnoses the log, then reboots the
-autopilot and checks the session reconnects and the script runs.
+Runs for three to four minutes: it sets telemetry rates, tests motors and servos, calibrates the RC inputs
+(stick movements sent as RC overrides from a second ground-station link), plans and uploads a survey, runs the
+preflight check, arms a simulated motorboat, drives a mission with a guided detour, uploads a Lua script,
+downloads, plots and diagnoses the log, runs both compass calibrations, reboots the autopilot, checks the session
+reconnects and the script runs, and finally reads back the session's own telemetry log.
 """
 import asyncio
 import json
@@ -14,10 +16,12 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from pymavlink import mavutil
 
 
 def documents():
@@ -126,6 +130,15 @@ class SitlTests(unittest.TestCase):
             self.assertTrue(Path(applied["backup"]).is_file())
             self.assertAlmostEqual((await call("read_parameter", {"name": "CRUISE_SPEED"}))["value"], 4.2, 5)
 
+            # ---- telemetry rates: this link is the simulator's SERIAL1, MAVLink channel 2 ----
+            rates = await call("set_telemetry_rate", {"hz": 5, "message_rates": {"ATTITUDE": 10}, "persist_channel": 2})
+            self.assertEqual(rates["message_acks"], {"ATTITUDE": "ACCEPTED"})
+            self.assertGreater(rates["measured_hz"]["GLOBAL_POSITION_INT"], 3.5, rates)
+            self.assertGreater(rates["measured_hz"]["ATTITUDE"], 8, rates)
+            self.assertTrue(rates["persisted"]["verified_all"], rates)
+            self.assertEqual(rates["persisted"]["parameters"]["MAV2_POSITION"], 5)
+
+
             # ---- missions, fence, rally ----
             plan = [{"command": "WAYPOINT", "lat": HOME[0] + 0.0003, "lon": HOME[1]},
                     {"command": "DO_CHANGE_SPEED", "param2": 3},
@@ -153,6 +166,20 @@ class SitlTests(unittest.TestCase):
             await call("clear_mission", {"mission_type": "fence"})
             self.assertEqual((await call("download_mission", {"mission_type": "fence"}))["count"], 0)
 
+            # ---- survey grid: plan, save, upload, and see it on the live map ----
+            d = 1 / 111195.08
+            area = [[HOME[0] + n * d, HOME[1] + e * d / .8149] for n, e in ((20, 10), (20, 130), (90, 150), (100, 30))]
+            grid = await call("plan_survey", {"polygon": area, "spacing_m": 15, "speed_ms": 3, "return_home": True,
+                                              "save_path": str(work / "survey.waypoints"), "upload": True})
+            self.assertEqual(grid["lines"], 5)
+            self.assertTrue(grid["upload"]["verified"], grid)
+            self.assertEqual(grid["mission_items"], 1 + 10 + 1)
+            self.assertTrue((work / "survey.waypoints").read_text().startswith("QGC WPL 110"))
+            with urllib.request.urlopen(start["viewer_url"] + "state?track=0", timeout=5) as reply:
+                shown = json.load(reply)["map"]
+            self.assertEqual(len(shown["mission"]), 10)
+            self.assertTrue((await call("upload_mission", {"path": str(wp_file)}))["verified"])  # back to the test route
+
             # ---- modes, arming and a real mission run ----
             self.assertTrue((await call("set_mode", {"mode": "HOLD"}))["confirmed_by_heartbeat"])
             bad = await client.call_tool("set_mode", {"mode": "ALT_HOLD"})
@@ -170,6 +197,44 @@ class SitlTests(unittest.TestCase):
             self.assertEqual(check["problems"], [], check)
             self.assertGreaterEqual(check["gps"]["fix_type"], 3)
             self.assertIn("罗盘", [s["name"] for s in check["sensors"]])
+
+            # ---- motor and servo output tests (disarmed; motor tests pass the same arming checks) ----
+            throttle = await call("motor_test", {"motor": "throttle", "throttle_pct": 20, "seconds": 2})
+            self.assertEqual(throttle["ack"], "ACCEPTED", throttle)
+            self.assertEqual(throttle["outputs_moved"]["3"], {"function": "Throttle", "before": 1500, "peak": 1600})
+            steer = await call("motor_test", {"motor": "steering", "throttle_pct": -30, "seconds": 1})
+            self.assertEqual(list(steer["outputs_moved"]), ["1"], steer)
+            self.assertEqual(steer["outputs_moved"]["1"]["peak"], 1350)
+            skid = await call("motor_test", {"motor": "throttle_left", "seconds": 1})
+            self.assertEqual(skid["outputs_moved"], {})  # a single-motor boat has no left/right thrusters
+            self.assertIn("note", skid)
+            servo = await call("servo_test", {"channel": 9, "pwm": 1800, "hold_s": 1})
+            self.assertTrue(servo["confirmed"], servo)
+            busy = await call("servo_test", {"channel": 3, "pwm": 1800})
+            self.assertEqual(busy["ack"], "FAILED")
+            self.assertTrue(any("in use" in m for m in busy["recent_messages"]), busy)
+
+            # ---- RC calibration: a second ground station moves the "sticks" with RC overrides ----
+            self.assertTrue((await call("rc_calibration", {"action": "start"}))["recording"])
+            sticks = mavutil.mavlink_connection("tcp:127.0.0.1:5773", source_system=255)  # MAV_GCS_SYSID
+            try:
+                sticks.wait_heartbeat(timeout=10)
+                for frame in ((1100, 1500, 1500), (1900, 1500, 1500), (1500, 1120, 1880),
+                              (1500, 1880, 1120), (1504, 1496, 1500)):
+                    for _ in range(6):
+                        sticks.mav.rc_channels_override_send(sticks.target_system, sticks.target_component,
+                                                             *frame, 1500, 0, 0, 0, 0)
+                        await asyncio.sleep(.1)
+            finally:
+                sticks.close()
+            preview = await call("rc_calibration", {"action": "status"})
+            self.assertEqual([c["channel"] for c in preview["channels"] if c["moved"]], [1, 2, 3])
+            self.assertEqual((preview["to_write"]["RC1_MIN"], preview["to_write"]["RC1_MAX"],
+                              preview["to_write"]["RC1_TRIM"]), (1100, 1900, 1504))
+            rc_done = await call("rc_calibration", {"action": "apply"})
+            self.assertTrue(rc_done["verified_all"], rc_done)
+            self.assertEqual((await call("read_parameter", {"name": "RC2_MAX"}))["value"], 1880)
+
 
             async def armed():
                 result = await call("arm_disarm", {"arm": True})
@@ -256,10 +321,12 @@ class SitlTests(unittest.TestCase):
             self.assertTrue(result["complete"], result)
             self.assertGreater(result["rate_kib_s"], 20)  # burst mode, not one block per round trip
             local = await call("list_local_logs")
-            self.assertEqual(local[0]["path"], result["path"])
+            self.assertEqual([l["path"] for l in local if l["format"] == "bin"][0], result["path"])
+            self.assertIn("tlog", {l["format"] for l in local})  # this session is being recorded
             overview = await call("log_overview", {"path": result["path"]})
             self.assertIn("AUTO", [m["mode"] for m in overview["mode_changes"]])
-            self.assertIn("ARMED_AT_LOG_START", [e["event"] for e in overview["events"]])
+            # The log opens at arming (ARMED_AT_LOG_START) or, once motor tests have started logging, before it.
+            self.assertTrue({"ARMED", "ARMED_AT_LOG_START"} & {e["event"] for e in overview["events"]}, overview["events"])
             self.assertGreater(overview["gps"]["distance_m"], 20)
             self.assertIn("Spd", overview["message_types"]["GPS"]["fields"])
             series = await call("log_series", {"path": result["path"], "fields": ["GPS.Spd", "BAT.Volt"], "max_points": 20})
@@ -281,6 +348,20 @@ class SitlTests(unittest.TestCase):
             self.assertEqual(by_name["GPS"]["status"], "OK")
             searched = await call("describe_parameters", {"search": "WP_RAD"})
             self.assertEqual([p["name"] for p in searched["parameters"]], ["WP_RADIUS"])
+            with urllib.request.urlopen(start["viewer_url"] + "state?track=0", timeout=5) as reply:
+                shown = json.load(reply)["map"]
+            self.assertGreater(len(shown["track"]), 20)  # the boat's path, a point every metre or more
+            self.assertEqual(len(shown["mission"]), 3)
+
+            # ---- compass: onboard calibration starts and reports progress; large-vehicle calibration ----
+            self.assertEqual((await call("compass_calibration", {"action": "start"}))["ack"], "ACCEPTED")
+            await asyncio.sleep(3)
+            progress = await call("compass_calibration", {"action": "status"})
+            self.assertEqual(progress["state"], "running", progress)
+            self.assertEqual((await call("compass_calibration", {"action": "cancel"}))["ack"], "ACCEPTED")
+            fixed = await call("compass_calibration", {"action": "fixed_yaw", "yaw_deg": 0})
+            self.assertEqual(fixed["ack"], "ACCEPTED", fixed)
+            self.assertIn("COMPASS_OFS_X", fixed["offsets_after"])
 
             # ---- reboot: the TCP link drops, reconnects, and the parameter table resyncs ----
             self.assertEqual((await call("reboot_autopilot"))["ack"], "ACCEPTED")
@@ -296,7 +377,23 @@ class SitlTests(unittest.TestCase):
                 cursor["after"] = page["cursor"]
                 return any("hello from mpmcp lua" in e["text"] for e in page["events"])
             await until(lua_running, 30)
-            self.assertTrue((await call("stop_live"))["stopped"])
+            stopped = await call("stop_live")
+            self.assertTrue(stopped["stopped"])
+
+            # ---- the session's own telemetry log ----
+            tlog = stopped["tlog"]["path"]
+            seen = await call("log_overview", {"path": tlog})
+            self.assertEqual(seen["format"], "tlog")
+            self.assertTrue({"AUTO", "GUIDED", "HOLD"} <= {m["mode"] for m in seen["mode_changes"]}, seen["mode_changes"])
+            self.assertIn("ARMED", [e["event"] for e in seen["events"]])
+            self.assertGreater(seen["gps"]["distance_m"], 20)
+            self.assertLess(seen["link"]["loss_pct"], 1)
+            self.assertGreater(seen["parameter_records"], 1000)
+            speed = await call("log_series", {"path": tlog, "fields": ["VFR_HUD.groundspeed"]})
+            self.assertGreater(speed["VFR_HUD.groundspeed"]["max"], 0.5)
+            path, _ = await call("plot_log_track", {"path": tlog})
+            self.assertGreater(path["gps_points"], 50)
+            self.assertGreater(path["mission_points"], 0)
 
     @staticmethod
     async def _complete(call):

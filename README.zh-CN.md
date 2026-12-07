@@ -23,21 +23,26 @@
 > 下水前做一次自检，告诉我还有什么不能解锁。
 > 前面有障碍，先往北开 30 米，再从第 3 个航点接回航线。
 > 下载最新的板载日志，自动诊断一遍，再画出 GPS.Spd、BAT.Volt 和航迹。
+> 这片水域按 10 米间距生成测区航线，航速 2 m/s，最后返航，上传。
+> 推进器 15% 油门转 2 秒，告诉我是哪个输出通道在动。
 
 截图和下方图片来自 ArduRover SITL 模拟船的实际运行，位于 ArduPilot 的 CMAC 测试场，不含真实载具数据。
 
 ## 主要功能
 
-- **飞行数据**：模式、锁定、位置、航速、航向、GPS、电池、航点距离和 EKF 摘要，另有本机实时监视页。
+- **飞行数据**：模式、锁定、位置、航速、航向、GPS、电池、航点距离和 EKF 摘要，另有本机实时监视页，地图上显示载具、航迹和航线。数传速率可按数据流或单条消息调整，并可写入飞控。
 - **参数**：搜索全参数表；单个或批量写入，逐个回读核对；查看显示名、说明、单位、范围、枚举值和是否需重启。
 - **参数文件**：导出、对比、导入 Mission Planner 的 `.param` 文件；导入先预览差异，写入前自动备份，默认跳过传感器 ID 等板卡专属参数。
 - **任务规划**：上传、下载航线、围栏和集结点，读回核对；自动补 Home 点和围栏顶点数；兼容 `.waypoints` 文件。
+- **测区航线**：类似 Mission Planner 的 Survey (Grid)，按间距和方向在多边形内生成往返航线，从离船最近的角开始，用于测深、声呐扫测和巡检。
 - **控制**：切换模式、解锁上锁、重启，或发送任意 MAVLink 命令；失败时附带飞控给出的原因。
 - **自检**：让飞控立即运行解锁前检查，列出全部 PreArm 失败原因，并解读传感器健康、GPS、EKF、振动、供电和数传信号。
 - **引导控制**：按坐标或「往北 30 米」开到指定点，随时改航速，再从指定航点切回 AUTO 接上航线。
+- **调试与校准**：电机测试和舵机输出测试，按飞控回报的输出核对；机载罗盘校准（显示进度和拟合度）、按已知航向的大型载具罗盘校准，以及先预览再写入的遥控器校准。
 - **飞控文件**：通过 MAVFTP 浏览、上传、下载、删除 SD 卡文件，Lua 脚本可直接以文本写入，按 CRC32 核对。
 - **板载日志**：MAVFTP burst 连续读取，可续传，按飞控端 CRC32 校验。
-- **看日志**：日志概览、字段曲线与统计、日志内参数、曲线图和 GPS 航迹图。
+- **数传日志**：每次实时连接都录成 Mission Planner 格式的 `.tlog`。
+- **看日志**：日志概览、字段曲线与统计、日志内参数、曲线图和 GPS 航迹图，支持飞控 `.BIN` 和 `.tlog`；`.tlog` 概览还给出数传丢包率和信号强度。
 - **日志诊断**：类似 Mission Planner 的 Auto Analysis，逐项检查振动、罗盘电机干扰、GPS、EKF、电池压降、飞控供电、CPU 和失控保护，给出结论和数值依据。
 
 <p align="center"><img src="https://raw.githubusercontent.com/JACOO-17/missionplanner-mcp/main/docs/track-demo.png" width="420" alt="SITL 模拟船跑完 AUTO 航线后的 GPS 航迹，颜色表示航速，叠加任务航点和模式切换"> <img src="https://raw.githubusercontent.com/JACOO-17/missionplanner-mcp/main/docs/plot-demo.png" width="420" alt="同一份日志的航速、电压、电流和舵机输出曲线"></p>
@@ -82,7 +87,7 @@ args = ["missionplanner-mcp"]
 tool_timeout_sec = 90
 ```
 
-`uvx missionplanner-mcp@0.4.1` 可固定版本；`uv tool install missionplanner-mcp` 可长期安装，之后命令直接写 `missionplanner-mcp`。
+`uvx missionplanner-mcp@0.5.0` 可固定版本；`uv tool install missionplanner-mcp` 可长期安装，之后命令直接写 `missionplanner-mcp`。
 
 </details>
 
@@ -120,19 +125,20 @@ cd "$([Environment]::GetFolderPath('MyDocuments'))\Mission Planner\sitl"; .\Ardu
 
 | 类别 | 工具 |
 | --- | --- |
-| 连接 | `list_serial_ports` `start_live` `stop_live` |
-| 飞行数据 | `get_live_state`（`include_raw` 附原始遥测）`get_live_messages` |
+| 连接 | `list_serial_ports` `start_live`（默认录 `.tlog`）`stop_live` |
+| 飞行数据 | `get_live_state`（`include_raw` 附原始遥测）`get_live_messages` `set_telemetry_rate` |
 | 参数 | `list_parameters` `read_parameter` `refresh_parameters` `describe_parameters` `set_parameter` `set_parameters` |
 | 参数文件 | `save_parameter_file` `compare_parameter_file` `apply_parameter_file`（默认仅预览） |
-| 任务 | `upload_mission` `download_mission` `clear_mission` `set_current_waypoint` `save_mission_file` |
+| 任务 | `upload_mission` `download_mission` `clear_mission` `set_current_waypoint` `save_mission_file` `plan_survey` |
 | 控制 | `set_mode` `arm_disarm` `reboot_autopilot` `send_command` |
 | 自检 | `preflight_check` |
+| 调试与校准 | `motor_test` `servo_test` `compass_calibration` `rc_calibration` |
 | 引导控制 | `guided_goto` `change_speed` `resume_mission` |
 | 飞控文件 | `list_board_files` `download_board_file` `upload_board_file` `delete_board_file` `make_board_dir` |
 | 板载日志 | `list_board_logs` `download_board_log` |
 | 看日志 | `list_local_logs` `log_overview` `log_series` `log_parameters` `plot_log` `plot_log_track` `diagnose_log` `analyze_log` |
 
-航点用命令名描述，如 `WAYPOINT`、`LOITER_TIME`、`DO_CHANGE_SPEED`、`RETURN_TO_LAUNCH`、`DO_SET_SERVO`；围栏用 `FENCE_POLYGON_VERTEX_INCLUSION`、`FENCE_CIRCLE_INCLUSION`，集结点用 `RALLY_POINT`，其他 `MAV_CMD_*` 同样可用。日志字段写作 `消息.字段`，如 `GPS.Spd`、`RCOU.C3`、`XKF1[0].Roll`。
+航点用命令名描述，如 `WAYPOINT`、`LOITER_TIME`、`DO_CHANGE_SPEED`、`RETURN_TO_LAUNCH`、`DO_SET_SERVO`；围栏用 `FENCE_POLYGON_VERTEX_INCLUSION`、`FENCE_CIRCLE_INCLUSION`，集结点用 `RALLY_POINT`，其他 `MAV_CMD_*` 同样可用。日志字段写作 `消息.字段`，如 `GPS.Spd`、`RCOU.C3`、`XKF1[0].Roll`；`.tlog` 用 MAVLink 名和原始数值，如 `VFR_HUD.groundspeed`、`GPS_RAW_INT.lat`（单位 degE7）。
 
 参数说明和日志字段说明读取 Mission Planner 缓存在 `C:\ProgramData\Mission Planner\` 的官方文件，按飞控类型和固件版本选择。没有这些文件时参数读写照常，只缺少说明；Lua 脚本创建的参数只返回当前值。
 
@@ -141,6 +147,9 @@ cd "$([Environment]::GetFolderPath('MyDocuments'))\Mission Planner\sitl"; .\Ardu
 - 飞控解锁时拒绝写参数；已解锁并在 AUTO 执行任务时拒绝上传航线。读写板载日志需先上锁。
 - `arm_disarm` 解锁后电机可能立即响应。台架调试请拆桨或断开动力电源；`force=true` 仅在你明确要求时使用。
 - 已解锁时 `guided_goto` 和 `resume_mission` 会让载具立即开动。目标点距当前位置超过 `max_distance_m`（默认 1000 米）时拒绝执行。
+- `motor_test` 会真实转动推进器或打舵，油门最大 60%、最长 10 秒，须在上锁状态进行，并要通过飞控的解锁检查。人、缆绳和手要远离桨；多旋翼务必拆桨。
+- 校准需先上锁。罗盘校准开始后即使取消，ArduPilot 也要求重启才能解锁。`rc_calibration` 只写入实际拨动过的通道，`apply` 逐个回读核对。
+- 凹形测区的航线之间的连接段可能穿出边界，`plan_survey` 会给出提示；执行前在实时页地图上核对航线。
 - 读写飞控文件需先上锁。`delete_board_file` 删除后不可恢复，同名上传会直接覆盖。会话被占用时工具会重置 MAVFTP 会话，可能打断地面站同时进行的文件传输。
 - 日志诊断的阈值参考 ArduPilot 文档和 Mission Planner。罗盘干扰按磁场强度随电流的变化估算，是下限；准确数值请用 compassmot 测量。
 - 不要对本工具开启自动批准，保留客户端在调用工具前的确认。
@@ -149,14 +158,15 @@ cd "$([Environment]::GetFolderPath('MyDocuments'))\Mission Planner\sitl"; .\Ardu
 
 ## 数据与隐私
 
-本工具只在本机运行，不访问互联网。实时监视页只监听 `127.0.0.1`，网址带随机令牌。导出和下载的文件保存在用户数据目录（Windows 为 `%LOCALAPPDATA%\missionplanner-mcp`，Linux/macOS 为 `~/.local/share/missionplanner-mcp`）：
+本工具只在本机运行，不访问互联网。实时监视页只监听 `127.0.0.1`，网址带随机令牌。页面地图离线绘制航迹和航线；OpenStreetMap 在线底图默认关闭，在页面上勾选后，浏览器才会向 OpenStreetMap 服务器请求当前区域的图块。导出和下载的文件保存在用户数据目录（Windows 为 `%LOCALAPPDATA%\missionplanner-mcp`，Linux/macOS 为 `~/.local/share/missionplanner-mcp`）：
 
 ```text
 missionplanner-mcp/            MPMCP_DATA_DIR 可改
 ├── 00000012-xxxxxxxx.BIN  板载日志，文件名带 CRC32（MPMCP_LOG_DIR 可单独指定）
 ├── params/                导出的参数和导入前的自动备份
 ├── files/                 从飞控下载的文件
-└── plots/                 曲线图和航迹图
+├── plots/                 曲线图和航迹图
+└── tlogs/                 每次实时连接的数传日志（start_live 设 record_tlog=false 可不录）
 ```
 
 | 环境变量 | 用途 |
@@ -174,7 +184,7 @@ uv run --locked python -m unittest discover -s tests -v
 uv build
 ```
 
-`test_sitl.py` 会自动启动 ArduRover 船模 SITL，只通过 MCP 工具调用完成全流程：参数与参数文件，航线、围栏和集结点，自检后解锁并实际跑 AUTO 航线，中途引导绕行再接回航线，上传 Lua 脚本，下载、分析和诊断日志，最后重启飞控，确认自动重连、参数重新同步、脚本开始运行。全程约 2 分钟，找不到模拟器时自动跳过。GitHub Actions 运行其余测试。
+`test_sitl.py` 会自动启动 ArduRover 船模 SITL，只通过 MCP 工具调用完成全流程：参数与参数文件，数传速率，航线、围栏、集结点和测区航线（并在实时页地图核对），自检，电机和舵机测试，用第二条链路发 RC 覆盖完成遥控器校准，解锁并实际跑 AUTO 航线，中途引导绕行再接回航线，上传 Lua 脚本，下载、分析和诊断日志，两种罗盘校准，重启飞控并确认自动重连、参数重新同步、脚本开始运行，最后分析本次会话录下的 `.tlog`。全程约 4 分钟，找不到模拟器时自动跳过。GitHub Actions 运行其余测试。
 
 测试覆盖范围和尚未验证的场景见 [验证范围](https://github.com/JACOO-17/missionplanner-mcp/blob/main/VALIDATION.md)。目前只在 ArduRover SITL 上完整验证；真实 Pixhawk、数传电台以及 Copter / Plane 尚未实测。
 

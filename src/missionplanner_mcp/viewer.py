@@ -1,4 +1,6 @@
-"""Loopback-only live view. Writes use the MCP parameter tool."""
+"""Loopback-only live view. Writes use the MCP tools; the page only reads.
+
+The map draws from local data. Online base-map tiles (OpenStreetMap) are off until the user ticks the box on the page."""
 import json
 import secrets
 import threading
@@ -22,11 +24,13 @@ class Viewer:
                     try:
                         offset = max(0, int(query.get("offset", ["0"])[0]))
                         after = max(0, int(query.get("after", ["0"])[0]))
+                        track = max(0, int(query.get("track", ["0"])[0]))
                     except ValueError:
                         self.send_error(400)
                         return
                     result = {"state": session.state(), "events": session.messages(after, 7, 150),
-                              "table": session.table(query.get("search", [""])[0], offset, 60)}
+                              "table": session.table(query.get("search", [""])[0], offset, 60),
+                              "map": session.map_state(track)}
                     data, mime = json.dumps(result, allow_nan=False).encode(), "application/json"
                 else:
                     self.send_error(404)
