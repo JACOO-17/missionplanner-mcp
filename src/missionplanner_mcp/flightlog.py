@@ -15,6 +15,8 @@ from pymavlink import mavutil
 from serial import SerialException
 from serial.tools import list_ports
 
+from .progress import report
+
 HEADER = struct.Struct("<H6BI")
 REMOTE = "/APM/LOGS"
 LOG_DIRS = (REMOTE, "logs")  # Pixhawk SD card first, then the SITL working directory
@@ -267,6 +269,7 @@ def read_into(board, out, size, end):
         if len(data) != count:
             raise ValueError("文件长度在读取期间发生变化，请重新读取。")
         out.write(data)
+        report(out.tell(), size, "reading")
 
 
 def crc_bytes(data):
@@ -360,6 +363,7 @@ def read_virtual(board, path, seconds, limit=2 * 2**20):
                         break
                     raise
                 out.write(data)
+                report(out.tell(), want, "reading")
                 if len(data) < 239:
                     break
     finally:
@@ -379,6 +383,7 @@ def write_file(board, path, data, seconds):
                 raise TransferTimeout(f"{seconds} 秒内只写入 {offset}/{len(data)} 字节，飞控上的文件不完整，请重试。")
             block = data[offset:offset+239]
             board.request(WRITE, block, offset=offset)
+            report(offset + len(block), len(data), "writing")
     finally:
         close_session(board)
     remote = board.crc(path.encode())
@@ -446,6 +451,7 @@ def _burst(board, out, size, end):
             if pos == out.tell():
                 out.write(raw[HEADER.size:HEADER.size + min(n, size - pos)])
                 progressed = True
+                report(out.tell(), size, "reading")
             # pos > out.tell(): a block was lost. Let this burst run out, then restart from the gap.
             if complete:
                 break

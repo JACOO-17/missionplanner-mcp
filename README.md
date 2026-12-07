@@ -29,8 +29,9 @@ Tuning means hunting through Mission Planner's parameter list and checking each 
 ## Why Mission Planner MCP
 
 - **The whole ground station, 49 tools**: parameters, parameter files, missions, survey grids, guided control, preflight checks, motor and servo tests, compass and RC calibration, onboard files and Lua scripts, onboard and telemetry logs, plots and automatic log diagnosis.
-- **Proven on real firmware and hardware**: every tool is exercised end to end against real ArduRover firmware, and it runs Pixhawk boats over USB and SiK telemetry radios.
+- **Boats, rovers, copters and planes**: every tool is exercised end to end against real ArduRover firmware, ArduCopter and ArduPlane fly full missions in the simulator under its control, and it runs Pixhawk boats over USB and SiK telemetry radios.
 - **Fast**: the full parameter table arrives in one MAVFTP transfer in seconds, the way Mission Planner does it; onboard logs download in burst mode with resume.
+- **Live progress**: log downloads, file transfers, reboots, parameter imports and compass calibration stream MCP progress notifications, so your client can show how far along they are.
 - **Hands-off reliability**: a USB autopilot that re-enumerates after a reboot is reconnected automatically; reboots are recognised even when the link never drops, and parameters resync on their own.
 - **Safe by design**: previews before writing, automatic backups, read-back of every value, CRC32 on every file, and refusals while armed.
 - **Local and private**: nothing leaves your computer; the live map is served on `127.0.0.1` only.
@@ -72,7 +73,7 @@ Requires Windows and [uv](https://docs.astral.sh/uv/); uv provides Python 3.11+ 
 2. Connect: "list serial ports and connect to COM3 at 57600" for USB or a telemetry radio, or "connect to tcp:127.0.0.1:5762" for SITL.
 3. Describe what you want. Before arming, mode changes or mission uploads, ask the assistant to restate what it is about to do.
 
-The tool descriptions the assistant reads are written in Chinese and work just as well in English conversations.
+Talk to it in any language: the assistant reads the English tool descriptions and answers in yours.
 
 <details>
 <summary><strong>Claude Desktop, Codex and .mcp.json</strong></summary>
@@ -99,7 +100,7 @@ args = ["missionplanner-mcp"]
 tool_timeout_sec = 90
 ```
 
-Use `uvx missionplanner-mcp@0.6.0` to pin a version, or `uv tool install missionplanner-mcp` to install it permanently and use `missionplanner-mcp` as the command.
+Use `uvx missionplanner-mcp@0.7.0` to pin a version, or `uv tool install missionplanner-mcp` to install it permanently and use `missionplanner-mcp` as the command.
 
 </details>
 
@@ -199,7 +200,7 @@ uv run --locked python -m unittest discover -s tests -v
 uv build
 ```
 
-`test_sitl.py` starts an ArduRover motorboat SITL and, using only MCP tool calls, runs the complete workflow: the parameter table over MAVFTP, parameter files with and without the old board's calibration; telemetry rates; missions, fences, rally points and a survey grid shown on the live map; a preflight check; motor and servo tests; RC calibration with sticks moved by RC overrides from a second link; arming and a real AUTO mission with a guided detour that rejoins the route; Lua script upload; log download, analysis and diagnosis; both compass calibrations with live progress; an import that reboots and fills in a parameter created by a script; a one-step script deployment that reports the parameters it added; and finally analysis of the session's own `.tlog`. It takes about two and a half minutes. Unit and protocol tests cover the rest, including automatic USB reconnection and reboot detection; GitHub Actions runs them on every push.
+`test_sitl.py` starts an ArduRover motorboat SITL and, using only MCP tool calls, runs the complete workflow: the parameter table over MAVFTP, parameter files with and without the old board's calibration; telemetry rates; missions, fences, rally points and a survey grid shown on the live map; a preflight check; motor and servo tests; RC calibration with sticks moved by RC overrides from a second link; arming and a real AUTO mission with a guided detour that rejoins the route; Lua script upload; log download, analysis and diagnosis; both compass calibrations with live progress; an import that reboots and fills in a parameter created by a script; a one-step script deployment that reports the parameters it added; and finally analysis of the session's own `.tlog`. It takes about two and a half minutes. `test_sitl_vehicles.py` flies ArduCopter (a quad) and ArduPlane the same way: parameters over MAVFTP with the right vehicle's metadata, mode names, preflight, mission upload, arming, takeoff, a guided reposition, rejoining the mission and coming home. Unit and protocol tests cover the rest, including progress notifications, automatic USB reconnection and reboot detection; GitHub Actions runs them on every push.
 
 The full test matrix is in [VALIDATION.md](https://github.com/JACOO-17/missionplanner-mcp/blob/main/VALIDATION.md).
 

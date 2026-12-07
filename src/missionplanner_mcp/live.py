@@ -15,6 +15,7 @@ from . import calibration
 from . import health
 from . import mission as missions
 from . import paramfiles
+from .progress import report
 
 M = DIALECT
 TELEMETRY = {"GPS_RAW_INT", "SYS_STATUS", "VFR_HUD", "ATTITUDE", "MISSION_CURRENT", "GLOBAL_POSITION_INT",
@@ -92,7 +93,8 @@ class Live:
         self.connects = 0       # times the vehicle was (re)found: first heartbeat, link back, or a reboot seen
         self.reconnects = 0     # serial ports reopened after the USB device went away
         self.boot_epoch = None     # when the vehicle booted (monotonic seconds), to notice a reboot the link hid
-        self.expect_reboot_until = 0
+        self.last_clock = self.last_stream_request = 0  # last telemetry carrying the vehicle clock; last ask for it
+        self.expect_reboot_until = self.reboot_sent = 0  # a reboot we asked for: until when to expect it, sent when
         self.param_ftp = os.environ.get("MPMCP_PARAM_FTP", "1") != "0"
         self.ftp_loading = False  # a MAVFTP parameter download is running; the stream waits for it
         self.param_source = None
@@ -278,6 +280,7 @@ class Live:
                     self.consume(msg)
                 now = time.monotonic()
                 self.maintain(now)
+                self.keep_streams(now)
                 if self.logfile and now - self.last_flush > 2:
                     self.logfile.flush()  # keep the tlog useful if the process is killed
                     self.last_flush = now
@@ -322,13 +325,24 @@ class Live:
         self.boot_epoch = None
         self.expect_reboot_until = 0
         self.load_parameters()
+        self.last_clock = time.monotonic()
+        self.request_streams(src)
+        for message in (M.MAVLINK_MSG_ID_AUTOPILOT_VERSION, M.MAVLINK_MSG_ID_HOME_POSITION):
+            self.link.mav.command_long_send(*src, M.MAV_CMD_REQUEST_MESSAGE, 0, message, 0, 0, 0, 0, 0, 0)
+
+    def request_streams(self, src):
+        self.last_stream_request = time.monotonic()
         if self.stream_hz or not self.port.startswith("udpin:"):
             for group in STREAMS:
                 self.link.mav.request_data_stream_send(*src, group, self.stream_hz or 2, 1)
         for message, interval in self.intervals.items():
             self.link.mav.command_long_send(*src, M.MAV_CMD_SET_MESSAGE_INTERVAL, 0, message, interval, 0, 0, 0, 0, 0)
-        for message in (M.MAVLINK_MSG_ID_AUTOPILOT_VERSION, M.MAVLINK_MSG_ID_HOME_POSITION):
-            self.link.mav.command_long_send(*src, M.MAV_CMD_REQUEST_MESSAGE, 0, message, 0, 0, 0, 0, 0, 0)
+
+    def keep_streams(self, now):
+        """Heartbeats without telemetry: the vehicle rebooted and forgot the rates asked for (they are kept in RAM),
+        or a radio lost the request. Ask again; the vehicle clock that then arrives also reveals the reboot."""
+        if self.target and self.fresh() and now - self.last_clock > 4 and now - self.last_stream_request > 4:
+            self.request_streams(self.target)
 
     def consume(self, msg):
         src = (msg.get_srcSystem(), msg.get_srcComponent())
@@ -387,12 +401,17 @@ class Live:
         elif kind in TELEMETRY:
             boot = getattr(msg, "time_boot_ms", None)
             if boot is not None:
+                self.last_clock = now
                 # When the vehicle booted, by this computer's clock. It holds still while the vehicle runs and
                 # jumps forward by about its old uptime when it reboots, even if the link never dropped long
                 # enough to notice (a fast reboot, a radio link). Its parameter table may then have changed.
                 epoch = now - boot / 1000
-                jump = 1.5 if now < self.expect_reboot_until else 4
-                if self.boot_epoch is not None and epoch - self.boot_epoch > jump:
+                expecting = now < self.expect_reboot_until
+                jump = 1.5 if expecting else 4
+                # A vehicle that booted after our reboot command is the rebooted one, even if no clock was seen
+                # before it (a reboot asked for right after connecting, before telemetry started).
+                if (self.boot_epoch is not None and epoch - self.boot_epoch > jump
+                        or expecting and self.boot_epoch is None and epoch > self.reboot_sent):
                     self.samples.clear()
                     self.on_connect(src)
                 self.boot_epoch = epoch
@@ -533,7 +552,8 @@ class Live:
         with self.commands:
             self.require_disarmed("修改参数")
             results = []
-            for name, value in values.items():
+            for n, (name, value) in enumerate(values.items()):
+                report(n, len(values), f"writing {name.upper()}")
                 try:
                     results.append(self._parameter(name.upper(), value))
                 except (ValueError, TimeoutError) as exc:
@@ -810,9 +830,13 @@ class Live:
             return calibration.mag_summary(compasses, params.get("COMPASS_OFFS_MAX"), params.get("COMPASS_CAL_FIT"),
                                            now, self.motion_dps())
 
+        def status():
+            pct = [v["progress"]["completion_pct"] for v in self.magcal.values() if v.get("progress")]
+            return min(pct, default=0), 100, "compass calibration"
+
         with self.cv:
             if wait:
-                self.cv.wait_for(lambda: self.error or build()["state"] in ("success", "failed"), timeout=wait)
+                self.wait_until(lambda: self.error or build()["state"] in ("success", "failed"), wait, status)
             out = build()
         if out["state"] in ("success", "failed") and self.magcal_rates is not None:
             with self.commands:
@@ -931,7 +955,9 @@ class Live:
             out = {"set_current": self._mission_set_current(seq)}
             out["mode_change"] = self._set_mode("AUTO")
             out["current_seq"] = self.samples.get("MISSION_CURRENT", (0, {}))[1].get("seq")
-            out["resumed"] = out["mode_change"]["confirmed_by_heartbeat"] and out["current_seq"] == seq
+            # A vehicle already at item seq moves straight on to the next one, so seq or later counts as resumed.
+            out["resumed"] = bool(out["set_current"].get("confirmed") and out["mode_change"]["confirmed_by_heartbeat"]
+                                  and (out["current_seq"] or 0) >= seq)
             return out
 
     # ---------- preflight ----------
@@ -978,15 +1004,17 @@ class Live:
             ack = self.command(M.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, (1,))
             if ack == "ACCEPTED":
                 with self.cv:
-                    self.expect_reboot_until = time.monotonic() + 60
+                    self.expect_reboot_until, self.reboot_sent = time.monotonic() + 60, started
         out = {"ack": ack}
         if ack != "ACCEPTED" or not wait:
             out["note"] = ("飞控重启后会重新上报心跳，参数表将自动重新同步"
                            + ("；USB 串口重新枚举后会自动重连。" if self.serial() else "。"))
             return out
         with self.cv:
-            back = self.cv.wait_for(lambda: self.connects > before and self.fresh(), timeout=wait)
-            complete = back and self.cv.wait_for(self.complete, timeout=max(0, wait - (time.monotonic() - started)))
+            back = self.wait_until(lambda: self.connects > before and self.fresh(), wait,
+                                   lambda: (time.monotonic() - started, wait, "waiting for the autopilot to restart"))
+            complete = back and self.wait_until(self.complete, wait - (time.monotonic() - started),
+                                                self.parameter_progress)
             out.update(back_online=bool(back), parameters_complete=bool(complete), parameters=len(self.indices),
                        parameter_source=self.param_source, waited_s=round(time.monotonic() - started, 1))
             out["messages"] = [e["text"] for e in self.events if e["id"] > mark][-25:]
@@ -998,7 +1026,21 @@ class Live:
 
     def wait_parameters(self, seconds):
         with self.cv:
-            return self.cv.wait_for(self.complete, timeout=seconds)
+            return self.wait_until(self.complete, seconds, self.parameter_progress)
+
+    def parameter_progress(self):
+        return len(self.indices), self.count or None, f"loading parameters ({self.param_source})"
+
+    def wait_until(self, predicate, timeout, status=None):
+        """cv.wait_for in one-second slices, reporting progress between them. Call with self.cv held."""
+        end = time.monotonic() + max(0, timeout)
+        while True:
+            left = end - time.monotonic()
+            done = self.cv.wait_for(predicate, timeout=max(0, min(1, left)))
+            if done or left <= 1:
+                return done
+            if status:
+                report(*status())
 
     def generic(self, cmd, params):
         with self.commands:

@@ -29,8 +29,9 @@
 ## 为什么选它
 
 - **完整地面站，49 个工具**：参数、参数文件、航线、测区航线、引导控制、自检、电机与舵机测试、罗盘与遥控器校准、飞控文件与 Lua 脚本、板载日志与数传日志、曲线图和日志自动诊断。
-- **真实固件与硬件上跑通**：每个工具都在真实 ArduRover 固件上端到端验证，并已通过 USB 和 SiK 数传操作 Pixhawk 无人船。
+- **船、车、多旋翼、固定翼都能用**：每个工具都在真实 ArduRover 固件上端到端验证；ArduCopter 和 ArduPlane 也在模拟器里由它控制飞完整任务；并已通过 USB 和 SiK 数传操作 Pixhawk 无人船。
 - **快**：整张参数表经 MAVFTP 一次读取，几秒完成，与 Mission Planner 做法一致；板载日志 burst 连续下载，可续传。
+- **实时进度**：下载日志、传文件、重启、导入参数、罗盘校准都会推送 MCP 进度通知，客户端可以显示进度。
 - **省心可靠**：USB 飞控重启后重新枚举会自动重连；即使链路没断也能识别飞控重启，参数自动重新同步。
 - **安全设计**：写入前预览、自动备份、逐项回读、文件 CRC32 校验，解锁状态下拒绝危险操作。
 - **本地私有**：数据不出本机，实时地图只在 `127.0.0.1` 上提供。
@@ -72,6 +73,8 @@
 2. 连接飞控。USB 或数传电台说「列出串口，连接 COM3，波特率 57600」；SITL 模拟器说「连接 tcp:127.0.0.1:5762」。
 3. 之后直接描述要做的事。涉及解锁、切模式和上传航线时，先让 AI 复述将要执行的操作。
 
+用中文提问即可：工具说明是英文的，AI 读懂后会用你的语言回答。
+
 <details>
 <summary><strong>Claude Desktop、Codex 和 .mcp.json 配置</strong></summary>
 
@@ -97,7 +100,7 @@ args = ["missionplanner-mcp"]
 tool_timeout_sec = 90
 ```
 
-`uvx missionplanner-mcp@0.6.0` 可固定版本；`uv tool install missionplanner-mcp` 可长期安装，之后命令直接写 `missionplanner-mcp`。
+`uvx missionplanner-mcp@0.7.0` 可固定版本；`uv tool install missionplanner-mcp` 可长期安装，之后命令直接写 `missionplanner-mcp`。
 
 </details>
 
@@ -196,7 +199,7 @@ uv run --locked python -m unittest discover -s tests -v
 uv build
 ```
 
-`test_sitl.py` 会自动启动 ArduRover 船模 SITL，只通过 MCP 工具调用完成全流程：经 MAVFTP 读取整张参数表，带和不带旧板校准值的参数文件导入；数传速率；航线、围栏、集结点和测区航线（并在实时页地图核对）；自检；电机和舵机测试；用第二条链路发 RC 覆盖完成遥控器校准；解锁并实际跑 AUTO 航线，中途引导绕行再接回航线；上传 Lua 脚本；下载、分析和诊断日志；两种罗盘校准并跟踪实时进度；一次自动重启并补写脚本新增参数的导入；一步部署脚本并报告它新增的参数；最后分析本次会话录下的 `.tlog`。全程约两分半钟。单元测试和协议测试覆盖其余部分，包括 USB 自动重连和飞控重启识别；GitHub Actions 在每次推送时运行。
+`test_sitl.py` 会自动启动 ArduRover 船模 SITL，只通过 MCP 工具调用完成全流程：经 MAVFTP 读取整张参数表，带和不带旧板校准值的参数文件导入；数传速率；航线、围栏、集结点和测区航线（并在实时页地图核对）；自检；电机和舵机测试；用第二条链路发 RC 覆盖完成遥控器校准；解锁并实际跑 AUTO 航线，中途引导绕行再接回航线；上传 Lua 脚本；下载、分析和诊断日志；两种罗盘校准并跟踪实时进度；一次自动重启并补写脚本新增参数的导入；一步部署脚本并报告它新增的参数；最后分析本次会话录下的 `.tlog`。全程约两分半钟。`test_sitl_vehicles.py` 用同样方式驾驶 ArduCopter（四旋翼）和 ArduPlane：经 MAVFTP 读参数并匹配对应机型的参数说明、模式名、自检、上传航线、解锁、起飞、引导改航、接回航线并返航。单元测试和协议测试覆盖其余部分，包括进度通知、USB 自动重连和飞控重启识别；GitHub Actions 在每次推送时运行。
 
 完整测试矩阵见 [验证范围](https://github.com/JACOO-17/missionplanner-mcp/blob/main/VALIDATION.md)。
 

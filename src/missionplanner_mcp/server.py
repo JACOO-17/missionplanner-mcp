@@ -1,5 +1,6 @@
 import atexit
 import contextlib
+import inspect
 import math
 import os
 import sys
@@ -8,8 +9,9 @@ import time
 from pathlib import Path
 from typing import Annotated, Literal
 
+import anyio
 from pydantic import Field
-from mcp.server.fastmcp import FastMCP, Image
+from mcp.server.fastmcp import Context, FastMCP, Image
 from . import flightlog
 from .flightlog import connected, directory, download, list_ports
 from .analysis import summarize
@@ -19,6 +21,7 @@ from .viewer import Viewer
 from . import logtools
 from . import mission as missions
 from . import paramfiles
+from . import progress
 from . import survey
 
 @contextlib.asynccontextmanager
@@ -30,13 +33,58 @@ async def quiet_stdout(app):
 
 
 mcp = FastMCP("missionplanner-mcp", lifespan=quiet_stdout)
+CALLS = threading.Lock()  # one tool at a time, as before; the event loop stays free for pings and progress
+
+
+def tool(fn):
+    """Register fn as an MCP tool that runs in a worker thread. Whatever it reports through progress.report
+    is sent to the client as progress notifications, at most twice a second. Returns fn unchanged."""
+    signature = inspect.signature(fn)
+
+    async def call(ctx, **kwargs):
+        latest, finished, result = {}, anyio.Event(), {}
+
+        def work():
+            with CALLS, progress.reporting(lambda *value: latest.__setitem__("value", value)):
+                return fn(**kwargs)
+
+        async def run():
+            try:
+                result["value"] = await anyio.to_thread.run_sync(work)
+            except BaseException as exc:  # handed back to FastMCP below, which reports it to the client
+                result["error"] = exc
+            finally:
+                finished.set()
+
+        sent = None
+        async with anyio.create_task_group() as group:
+            group.start_soon(run)
+            while not finished.is_set():
+                with anyio.move_on_after(.5):
+                    await finished.wait()
+                value = latest.get("value")
+                if value is not None and value != sent and not finished.is_set():
+                    sent = value
+                    await ctx.report_progress(*value)
+        if "error" in result:
+            raise result["error"]
+        return result["value"]
+
+    ctx = inspect.Parameter("ctx", inspect.Parameter.KEYWORD_ONLY, annotation=Context)
+    call.__signature__ = signature.replace(parameters=[*signature.parameters.values(), ctx])
+    call.__annotations__ = {**fn.__annotations__, "ctx": Context}
+    call.__name__, call.__qualname__, call.__module__ = fn.__name__, fn.__qualname__, fn.__module__
+    mcp.tool(name=fn.__name__, description=inspect.getdoc(fn))(call)
+    return fn
+
+
 Port = Annotated[str, Field(min_length=1, max_length=80,
-                            description="串口名（如 COM3）、udpin:127.0.0.1:14551 或 tcp:127.0.0.1:5760")]
-Baud = Annotated[int, Field(ge=1200, le=3000000, description="飞控与接收端配置的波特率，网络连接时忽略")]
+                            description="Serial port (e.g. COM3), udpin:127.0.0.1:14551 or tcp:127.0.0.1:5760")]
+Baud = Annotated[int, Field(ge=1200, le=3000000, description="Baud rate configured on the autopilot and radio; ignored for network links")]
 Name = Annotated[str, Field(pattern=r"^[A-Za-z0-9_]{1,16}$")]
 Value = Annotated[float, Field(allow_inf_nan=False)]
 MissionType = Literal["mission", "fence", "rally"]
-LocalPath = Annotated[str, Field(min_length=3, max_length=400, description="本机绝对路径")]
+LocalPath = Annotated[str, Field(min_length=3, max_length=400, description="Absolute path on this computer")]
 
 
 def default_data_dir():
@@ -70,18 +118,20 @@ def absolute(path):
 
 
 # ---------------- connection & flight data ----------------
-@mcp.tool()
+@tool
 def list_serial_ports() -> list[dict]:
-    """列出本机可用串口和设备描述。"""
+    """List the serial ports on this computer with their device descriptions."""
     return [{"port": p.device, "description": p.description} for p in list_ports.comports()]
 
 
-@mcp.tool()
+@tool
 def start_live(port: Port, baud: Baud = 57600, record_tlog: bool = True) -> dict:
-    """建立持续连接：接收遥测、飞控消息和全部参数，之后参数、航点、模式、日志工具都走这条链路。
-    port 可为串口、udpin:127.0.0.1:端口（地面站转发）或 tcp:主机:端口（SITL 模拟器、机载转发）。
-    返回仅本机可打开的实时监视页（含地图）。默认像 Mission Planner 一样把收发的遥测录成 .tlog（数据目录 tlogs），
-    stop_live 后可用 log_overview / log_series / plot_log_track 分析。重复调用同一连接可取回网址。
+    """Open a persistent link to the autopilot: telemetry, autopilot messages and the full parameter table.
+    The parameter, mission, mode, file and log tools then use this link. port is a serial port,
+    udpin:127.0.0.1:PORT (forwarded by a ground station) or tcp:HOST:PORT (SITL, onboard router).
+    Returns a local live-monitor URL with a map. Like Mission Planner it records a .tlog by default (data folder
+    tlogs); after stop_live analyse it with log_overview / log_series / plot_log_track. Calling again with the
+    same link returns the URL.
     """
     global session, viewer
     if session and (session.port != port or session.baud != baud):
@@ -110,9 +160,9 @@ def fetch_route(live):
         pass  # no mission support, or the link is busy: the map fills in on the next download or upload
 
 
-@mcp.tool()
+@tool
 def stop_live() -> dict:
-    """关闭本地监视页并释放实时会话的串口或网络端口。"""
+    """Close the live monitor and release the serial or network port of the live session."""
     global session, viewer
     if viewer:
         viewer.close()
@@ -129,39 +179,40 @@ def stop_live() -> dict:
 atexit.register(stop_live)
 
 
-@mcp.tool()
+@tool
 def get_live_state(include_raw: bool = False) -> dict:
-    """飞行数据：模式、锁定、位置、航速、航向、GPS、电池、航点距离、当前航点及各类数据年龄。
-    include_raw=true 时附带全部原始 MAVLink 遥测字段。
+    """Flight data: mode, armed state, position, speed, heading, GPS, battery, waypoint distance, current
+    waypoint and the age of each data source. include_raw=true adds every raw MAVLink telemetry field.
     """
     return current().state(raw=include_raw)
 
 
-@mcp.tool()
+@tool
 def get_live_messages(after: Annotated[int, Field(ge=0)] = 0,
                       max_severity: Annotated[int, Field(ge=0, le=7)] = 7,
                       limit: Annotated[int, Field(ge=1, le=200)] = 60) -> dict:
-    """按游标获取本次连接的飞控消息；max_severity=4 包含警告和更严重的消息。"""
+    """Autopilot messages (STATUSTEXT) of this session from a cursor; max_severity=4 returns warnings and worse."""
     return current().messages(after, max_severity, limit)
 
 
 # ---------------- parameters ----------------
-@mcp.tool()
+@tool
 def list_parameters(search: str = "", offset: Annotated[int, Field(ge=0)] = 0,
                     limit: Annotated[int, Field(ge=1, le=250)] = 100,
                     wait_complete_s: Annotated[int, Field(ge=0, le=180, description=(
-                        "参数表还没收齐时最多等这么多秒再返回，0 表示立即返回"))] = 0) -> dict:
-    """查询当前飞控的全部参数表，可按名称片段搜索和分页。连接或重启后先给 wait_complete_s（如 60）等参数收齐。
-    参数默认经 MAVFTP 一次读取整张表（数秒），飞控不支持时自动改为逐条同步。"""
+                        "If the table is still loading, wait up to this many seconds for it; 0 returns at once"))] = 0) -> dict:
+    """The autopilot's full parameter table, searchable by name fragment and paged. Right after connecting or a
+    reboot pass wait_complete_s (e.g. 60). The table is read over MAVFTP in one transfer (seconds), falling back
+    to the PARAM_VALUE stream on autopilots without it."""
     live = current()
     if wait_complete_s:
         live.wait_parameters(wait_complete_s)
     return live.table(search, offset, limit)
 
 
-@mcp.tool()
+@tool
 def refresh_parameters(wait_complete_s: Annotated[int, Field(ge=0, le=180)] = 0) -> dict:
-    """清空本次参数缓存，重新向飞控读取完整参数表；wait_complete_s 大于 0 时等到收齐再返回。"""
+    """Drop the cached parameters and read the full table again; with wait_complete_s, return once it is complete."""
     live = current()
     with live.cv:
         live.require_link()
@@ -174,9 +225,9 @@ def refresh_parameters(wait_complete_s: Annotated[int, Field(ge=0, le=180)] = 0)
     return out
 
 
-@mcp.tool()
+@tool
 def read_parameter(name: Name) -> dict:
-    """向飞控查询一个参数的当前值和 MAVLink 类型。"""
+    """Ask the autopilot for one parameter's current value and MAVLink type."""
     return current().parameter(name)
 
 
@@ -190,11 +241,12 @@ def metadata_for(names):
     return paramfiles.describe(names, version, vehicle)
 
 
-@mcp.tool()
+@tool
 def describe_parameters(names: Annotated[list[Name], Field(max_length=60)] = [], search: str = "") -> dict:
-    """查参数说明（Mission Planner 参数说明库）：显示名、说明、单位、范围、可选值、位掩码和是否需重启。
-    给 names 查指定参数；或给 search 按名称片段搜索说明库和飞控当前参数（最多 60 条）。连接时附带当前值。
-    Lua 脚本创建的参数不在说明库中，只返回当前值。
+    """Parameter documentation from Mission Planner's metadata: display name, description, units, range, values,
+    bitmask and whether a reboot is needed. Give names, or search by name fragment across the metadata and the
+    autopilot's parameters (up to 60). Includes current values when connected. Parameters created by Lua scripts
+    have no metadata; only their value is returned.
     """
     if not names and not search:
         raise ValueError("请提供 names 或 search。")
@@ -234,23 +286,24 @@ def annotate(results):
     return results
 
 
-@mcp.tool()
+@tool
 def set_parameter(name: Name, value: Value) -> dict:
-    """修改一个飞控参数。读取原值，在上锁状态写入，独立回读并返回 verified；超出说明库范围时附 warnings。"""
+    """Set one parameter (vehicle disarmed). Reads the old value, writes, reads back independently and returns
+    verified; adds warnings when the value is outside the documented range."""
     return annotate([current().parameter(name, value)])[0]
 
 
-@mcp.tool()
+@tool
 def set_parameters(values: Annotated[dict[Name, Value], Field(min_length=1, max_length=300)]) -> dict:
-    """批量修改参数，如 {"CRUISE_SPEED": 2, "WP_RADIUS": 3}。逐个写入并回读，返回每项 verified。"""
+    """Set several parameters, e.g. {"CRUISE_SPEED": 2, "WP_RADIUS": 3}. Each is written and read back."""
     results = annotate(current().parameters(values))
     return {"verified_all": all(r.get("verified") for r in results), "results": results,
             "reboot_required": sorted(r["name"] for r in results if r.get("reboot_required"))}
 
 
-@mcp.tool()
+@tool
 def save_parameter_file(path: LocalPath | None = None) -> dict:
-    """把飞控全部参数保存为 Mission Planner 格式的 .param 文件（NAME,VALUE）。不给 path 时存到数据目录的 params 子目录。"""
+    """Save all parameters to a Mission Planner .param file (NAME,VALUE); without path it goes to the data folder's params."""
     live = current()
     values = live.snapshot()
     target = absolute(path) if path else DATA / "params" / f"params-{stamp()}.param"
@@ -261,28 +314,30 @@ def save_parameter_file(path: LocalPath | None = None) -> dict:
 
 
 ExcludeCalibration = Annotated[bool, Field(description=(
-    "导入到另一块（新）飞控时设为 true：不写加速度计/陀螺仪/罗盘的偏移和比例、温度校准、AHRS_TRIM，"
-    "以及罗盘 USE/EXTERNAL/ORIENT（新板识别罗盘的顺序可能不同）。恢复同一块飞控的备份时保持 false"))]
+    "true when importing into another (new) board: skips accelerometer/gyro/compass offsets and scales, temperature "
+    "calibration, AHRS_TRIM and compass USE/EXTERNAL/ORIENT (a new board may enumerate compasses differently). "
+    "Keep false when restoring a backup to the same board"))]
 
 
-@mcp.tool()
+@tool
 def compare_parameter_file(path: LocalPath, exclude_calibration: ExcludeCalibration = False) -> dict:
-    """把 .param/.parm 文件与飞控当前参数对比，列出不同的值、飞控上没有的参数和按板卡跳过的参数。"""
+    """Compare a .param/.parm file with the autopilot: values that differ, names not on the vehicle, board-specific skips."""
     wanted, problems = paramfiles.read_param_file(absolute(path))
     result = paramfiles.diff(current().snapshot(), wanted, exclude_calibration=exclude_calibration)
     return {"file_count": len(wanted), "unreadable_lines": problems[:20], **result}
 
 
-@mcp.tool()
+@tool
 def apply_parameter_file(path: LocalPath, apply: bool = False, include_board_specific: bool = False,
                          exclude_calibration: ExcludeCalibration = False,
                          reboot_and_retry: Annotated[bool, Field(description=(
-                             "写入后若有需重启的参数或飞控上暂时没有的参数（如 SCR_ENABLE=1 后才出现的 SCR_*），"
-                             "自动重启、等参数重新收齐后补写，最多 3 轮，直到没有可补的为止"))] = False,
+                             "When written parameters need a reboot or some are not on the vehicle yet (e.g. SCR_* "
+                             "that appear after SCR_ENABLE=1), reboot, wait for the table and write the rest; up to 3 rounds"))] = False,
                          only: Annotated[list[Name], Field(max_length=300)] = []) -> dict:
-    """把参数文件写入飞控。默认 apply=false 只预览差异；确认后 apply=true 逐个写入并回读。
-    默认跳过传感器 ID、统计计数等板卡相关参数；换新飞控时加 exclude_calibration=true，
-    一次写完再加 reboot_and_retry=true。only 可限定只写其中某些参数。写入前会自动备份当前参数。
+    """Write a parameter file to the autopilot. apply=false (default) previews the changes; apply=true writes and
+    reads back each one, after an automatic backup. Board-specific values (sensor IDs, counters) are skipped by
+    default. For a replacement board use exclude_calibration=true, and reboot_and_retry=true to finish in one call.
+    only limits the write to the listed names.
     """
     live = current()
     wanted, problems = paramfiles.read_param_file(absolute(path))
@@ -331,16 +386,17 @@ MessageName = Annotated[str, Field(pattern=r"^[A-Za-z0-9_]{3,40}$")]
 STREAM_PARAMS = ("EXT_STAT", "RC_CHAN", "POSITION", "EXTRA1", "EXTRA2", "EXTRA3")  # the groups start_live requests
 
 
-@mcp.tool()
-def set_telemetry_rate(hz: Annotated[int | None, Field(ge=1, le=50, description="各数据流的统一速率")] = None,
+@tool
+def set_telemetry_rate(hz: Annotated[int | None, Field(ge=1, le=50, description="One rate for all telemetry streams")] = None,
                        message_rates: Annotated[dict[MessageName, Annotated[float, Field(ge=-1, le=100)]],
-                                                Field(max_length=20, description="单独设置某些消息，如 {\"ATTITUDE\": 10}；0 停发，-1 恢复默认")] = {},
+                                                Field(max_length=20, description="Per-message rates, e.g. {\"ATTITUDE\": 10}; 0 stops, -1 restores the default")] = {},
                        persist_channel: Annotated[int | None, Field(ge=1, le=8, description=(
-                           "同时写入飞控参数让速率重启后保持：MAVn_*（4.7 及以后）或 SR(n-1)_*。"
-                           "1 通常是 USB（SERIAL0），2 是 TELEM1 数传"))] = None) -> dict:
-    """数传速率（Mission Planner 的 Telemetry Rates）：请求飞控按 hz 发送状态、位置、姿态、遥控等数据流，
-    或单独调某条消息的速率；之后每次重连都会重新请求。返回实测速率 measured_hz。
-    窄带数传（如 57600 波特 SiK）建议 2–4 Hz；USB 和网络可到 10 Hz 以上。经 Mission Planner 转发时它也会请求速率，以后到者为准。"""
+                           "Also save the rate in parameters so it survives a reboot: MAVn_* (4.7 and later) or "
+                           "SR(n-1)_*. 1 is usually USB (SERIAL0), 2 is the TELEM1 radio"))] = None) -> dict:
+    """Telemetry rates (Mission Planner's Telemetry Rates): request status, position, attitude, RC and other streams
+    at hz, or set single messages; re-requested after every reconnect. Returns the measured rates (measured_hz).
+    Use 2-4 Hz on narrow radios (57600 baud SiK) and 10 Hz or more on USB or network. When Mission Planner forwards
+    the link it also requests rates, and the last request wins."""
     live = current()
     if hz is None and not message_rates:
         raise ValueError("请给 hz 或 message_rates。")
@@ -361,45 +417,49 @@ def set_telemetry_rate(hz: Annotated[int | None, Field(ge=1, le=50, description=
 
 
 # ---------------- vehicle commands ----------------
-@mcp.tool()
-def set_mode(mode: Annotated[str, Field(description="MANUAL、HOLD、AUTO、GUIDED、RTL、SMART_RTL、LOITER、ACRO、STEERING 等")]) -> dict:
-    """切换飞行模式，并用心跳确认。"""
+@tool
+def set_mode(mode: Annotated[str, Field(description="MANUAL, HOLD, AUTO, GUIDED, RTL, SMART_RTL, LOITER, ACRO, STEERING, ...")]) -> dict:
+    """Change the flight mode and confirm it from the heartbeat."""
     return current().set_mode(mode)
 
 
-@mcp.tool()
+@tool
 def arm_disarm(arm: bool, force: bool = False) -> dict:
-    """解锁（arm=true）或上锁（arm=false）。解锁后电机可能立即响应，载具须在安全位置并拆桨或有人看护。
-    force=true 跳过解锁检查或强制上锁，仅在用户明确要求时使用。失败时返回最近飞控消息说明原因。
+    """Arm (arm=true) or disarm. Motors may respond as soon as the vehicle arms: it must be in a safe place, with
+    propellers off or someone watching. force=true skips arming checks or forces a disarm; use it only when the
+    user explicitly asks. On failure the recent autopilot messages give the reason.
     """
     return current().arm(arm, force)
 
 
-@mcp.tool()
+@tool
 def reboot_autopilot(wait_s: Annotated[int, Field(ge=0, le=180, description=(
-        "大于 0 时等飞控重新上线、参数表重新收齐再返回（USB 串口会自动重连），并附带重启后的飞控消息"))] = 0) -> dict:
-    """重启飞控（须已上锁）。修改 reboot_required 参数后使用；给 wait_s（如 90）一步等到重启完成。"""
+        "If above 0, wait until the autopilot is back and the parameter table is complete (USB is reopened "
+        "automatically), and include the messages after the reboot"))] = 0) -> dict:
+    """Reboot the autopilot (disarmed), e.g. after changing reboot_required parameters; wait_s (e.g. 90) waits for it."""
     return current().reboot(wait_s)
 
 
-@mcp.tool()
+@tool
 def preflight_check() -> dict:
-    """下水/起飞前自检：让飞控立即运行解锁前检查，收集所有 PreArm 失败原因，并解读传感器健康、GPS、EKF、
-    振动、电池、飞控供电和数传信号。ready_to_arm 为 true 表示飞控此刻允许解锁；problems 列出需要处理的项。"""
+    """Preflight check: makes the autopilot run its arming checks now, collects every PreArm failure, and explains
+    sensor health, GPS, EKF, vibration, battery, board power and radio signal. ready_to_arm true means the
+    autopilot would arm right now; problems lists what to fix."""
     return current().preflight()
 
 
-@mcp.tool()
+@tool
 def guided_goto(lat: Annotated[float | None, Field(ge=-90, le=90)] = None,
                 lon: Annotated[float | None, Field(ge=-180, le=180)] = None,
                 north_m: Annotated[float | None, Field(ge=-20000, le=20000)] = None,
                 east_m: Annotated[float | None, Field(ge=-20000, le=20000)] = None,
-                alt_m: Annotated[float, Field(ge=-100, le=10000, description="相对 Home 高度，船和车忽略")] = 0,
+                alt_m: Annotated[float, Field(ge=-100, le=10000, description="Altitude above Home; ignored by boats and rovers")] = 0,
                 speed_ms: Annotated[float | None, Field(gt=0, le=100)] = None,
                 max_distance_m: Annotated[float, Field(gt=0, le=50000)] = 1000) -> dict:
-    """引导模式去一个点：给 lat/lon，或给相对当前位置的 north_m/east_m（如北 50 米）。不在 GUIDED 时先切换。
-    已解锁时载具会立即开过去，到点后原地保持（船会在点附近徘徊）。目标远于 max_distance_m 时拒绝。
-    返回 confirmed 表示飞控已回报同一目标点。之后可用 resume_mission 回到航线。"""
+    """Go to a point in GUIDED mode: lat/lon, or north_m/east_m from the current position (e.g. 50 m north).
+    Switches to GUIDED if needed. When armed the vehicle sets off at once and holds at the point (a boat loiters
+    around it). Targets beyond max_distance_m are refused. confirmed means the autopilot echoed the same target.
+    Use resume_mission afterwards to rejoin the mission."""
     live = current()
     if (lat is None) != (lon is None) or (north_m is None) != (east_m is None) or (lat is None) == (north_m is None):
         raise ValueError("请二选一：同时给 lat 和 lon，或同时给 north_m 和 east_m。")
@@ -413,36 +473,39 @@ def guided_goto(lat: Annotated[float | None, Field(ge=-90, le=90)] = None,
     return out
 
 
-@mcp.tool()
+@tool
 def change_speed(speed_ms: Annotated[float, Field(gt=0, le=100)]) -> dict:
-    """修改当前目标航速（m/s，MAV_CMD_DO_CHANGE_SPEED）。在 AUTO、GUIDED、RTL 等自动模式下生效，
-    AUTO 中会被后续航点里的 DO_CHANGE_SPEED 覆盖；永久修改巡航速度请改 CRUISE_SPEED（船/车）或 WPNAV_SPEED 等参数。"""
+    """Change the target speed (m/s, MAV_CMD_DO_CHANGE_SPEED) in AUTO, GUIDED, RTL and other auto modes. A later
+    DO_CHANGE_SPEED in the mission overrides it; for a permanent change set CRUISE_SPEED (boats, rovers),
+    WPNAV_SPEED or similar."""
     return current().change_speed(speed_ms)
 
 
-@mcp.tool()
-def resume_mission(seq: Annotated[int, Field(ge=1, le=65535, description="下一个要执行的航点序号，第 1 项是第一个真实航点")]) -> dict:
-    """回到航线：把下一个航点设为 seq，再切到 AUTO，从该航点继续执行。用于引导绕行后从指定航点接回任务。
-    已解锁时会立即开始执行。resumed 为 true 表示模式和当前航点都已确认。"""
+@tool
+def resume_mission(seq: Annotated[int, Field(ge=1, le=65535, description="Next mission item to run; 1 is the first real waypoint")]) -> dict:
+    """Rejoin the mission: set the next item to seq and switch to AUTO, e.g. after a guided detour. When armed
+    it starts at once. resumed true means both the mode and the current item were confirmed."""
     return current().resume_mission(seq)
 
 
-@mcp.tool()
+@tool
 def compass_calibration(action: Literal["start", "status", "accept", "cancel", "fixed_yaw"],
-                        compass_mask: Annotated[int, Field(ge=0, le=255, description="要校准的罗盘位掩码，0 表示全部")] = 0,
+                        compass_mask: Annotated[int, Field(ge=0, le=255, description="Bitmask of compasses to calibrate; 0 means all")] = 0,
                         autosave: bool = True,
-                        yaw_deg: Annotated[float | None, Field(ge=0, lt=360, description="fixed_yaw 用：船头真实航向（相对真北）")] = None,
+                        yaw_deg: Annotated[float | None, Field(ge=0, lt=360, description="For fixed_yaw: the vehicle's true heading (from true north)")] = None,
                         lat: Annotated[float | None, Field(ge=-90, le=90)] = None,
                         lon: Annotated[float | None, Field(ge=-180, le=180)] = None,
                         wait_s: Annotated[int, Field(ge=0, le=60, description=(
-                            "status 用：最多等这么多秒，校准出结果就立即返回"))] = 0) -> dict:
-    """罗盘校准（须上锁）。机载校准：action=start 后把飞控或整船绕各轴缓慢翻转，status（可带 wait_s）查看进度和结果。
-    start 自动请求 2 Hz 进度（数传链路也能看到实时进度），列出参与校准的罗盘（型号、总线、内置/外置），
-    并识别飞控内存不足开不了校准线程的情况；status 给出数据新鲜度、飞控转动速度、进度停滞提示，
-    失败时在 why 中说明原因（拟合误差超门槛、方向不符、磁场强度不符、偏移过大）。
-    autosave=false 时成功后用 accept 保存，cancel 放弃。
-    船太大无法翻转时用 fixed_yaw（Mission Planner 的 Large Vehicle MagCal）：船头对准已知真航向静止，给 yaw_deg，
-    飞控按当地地磁模型一次算出偏移；需要 GPS 定位，或给 lat/lon。两种方式完成后都要重启飞控。"""
+                            "For status: wait up to this many seconds, returning as soon as there is a result"))] = 0) -> dict:
+    """Compass calibration (disarmed). Onboard: action=start, then slowly rotate the autopilot or the whole vehicle
+    about every axis; status (optionally with wait_s) reports progress and the result. start requests progress at
+    2 Hz (live progress even over a radio), lists the compasses (sensor, bus, internal/external) and detects an
+    autopilot too short of memory to start the calibration thread. status shows data freshness, how fast the
+    vehicle is turning and stalled progress, and on failure explains why (fitness over the limit, orientation,
+    field strength, offsets too large). With autosave=false, accept saves a success and cancel discards it.
+    For a vehicle too large to rotate use fixed_yaw (Mission Planner's Large Vehicle MagCal): hold it still on a
+    known true heading yaw_deg and the autopilot computes offsets from the local field model; needs a GPS fix or
+    lat/lon. Reboot the autopilot after either method."""
     live = current()
     if action == "fixed_yaw":
         if yaw_deg is None:
@@ -453,11 +516,12 @@ def compass_calibration(action: Literal["start", "status", "accept", "cancel", "
     return live.compass_cal(action, compass_mask, autosave, wait_s)
 
 
-@mcp.tool()
+@tool
 def rc_calibration(action: Literal["start", "status", "apply", "cancel"]) -> dict:
-    """遥控器校准（Mission Planner 的 Radio Calibration，须上锁）：start 后把每个摇杆和开关推到两头，再让摇杆回中；
-    status 预览每个通道记录到的最小/最大/中位和将写入的 RCn_MIN/MAX/TRIM；apply 写入并回读核对，cancel 放弃。
-    没有拨动过（范围小于 300 µs）的通道不会改。多旋翼和固定翼的油门通道中位取最低值。"""
+    """RC calibration (Mission Planner's Radio Calibration, disarmed): after start move every stick and switch to
+    both ends, then centre the sticks. status previews each channel's min/max/trim and the RCn_MIN/MAX/TRIM to
+    write; apply writes and reads them back; cancel stops. Channels not moved (range under 300 us) are left alone.
+    Multicopter and plane throttle trims are set to the minimum."""
     live = current()
     if action in ("start", "cancel"):
         return live.rc_cal(action)
@@ -478,38 +542,46 @@ def rc_calibration(action: Literal["start", "status", "apply", "cancel"]) -> dic
 ROVER_MOTORS = {"throttle": 1, "steering": 2, "throttle_left": 3, "throttle_right": 4, "mainsail": 5}
 
 
-@mcp.tool()
+@tool
 def motor_test(motor: Annotated[str, Field(pattern=r"^(throttle|steering|throttle_left|throttle_right|mainsail|[1-9]|1[0-2])$",
-                                           description="船/车：throttle、steering、throttle_left、throttle_right、mainsail；"
-                                                       "多旋翼：电机测试序号 1–12（1 是 A 号电机，按顺时针）")],
-               throttle_pct: Annotated[float | None, Field(ge=-60, le=60, description="油门百分比；船/车负值为倒车，转向为左右打舵比例")] = None,
+                                           description="Boat/rover: throttle, steering, throttle_left, throttle_right, mainsail; "
+                                                       "multicopter or QuadPlane: motor test number 1-12 (1 is motor A, clockwise)")],
+               throttle_pct: Annotated[float | None, Field(ge=-60, le=60, description="Throttle percent; negative is reverse on boats and rovers, steering left/right")] = None,
                pwm: Annotated[int | None, Field(ge=900, le=2100)] = None,
                seconds: Annotated[float, Field(gt=0, le=10)] = 2) -> dict:
-    """电机测试（Mission Planner 的 Motor Test）：在上锁状态让一个推进器或舵机按给定油门转 seconds 秒，核对输出是否变化。
-    船在岸上测试时推进器会空转，请让桨远离人和缆绳；多旋翼务必拆桨。throttle_pct 和 pwm 二选一，默认 10%。
-    返回 outputs_moved 列出实际变化的输出通道、功能和峰值 PWM；失败时返回飞控给出的原因。"""
+    """Motor test (Mission Planner's Motor Test), disarmed: run one thruster or steering servo at the given
+    throttle for seconds and check the output changes. Keep the propeller clear of people and lines; remove
+    multicopter propellers. Give throttle_pct or pwm (default 10 %). outputs_moved lists the outputs that changed,
+    their function and peak PWM; on failure the autopilot's reason is returned."""
     if throttle_pct is not None and pwm is not None:
         raise ValueError("throttle_pct 和 pwm 二选一。")
     number = ROVER_MOTORS.get(motor) or int(motor)
     live = current()
     if motor in ROVER_MOTORS and live.vehicle() != "Rover":
         raise ValueError(f"{motor} 只用于船和车；{live.vehicle()} 请用电机序号 1–12。")
+    if live.vehicle() == "Plane":
+        with live.cv:
+            quadplane = live.params.get("Q_ENABLE", (0, 0))[1]
+        if not quadplane:
+            raise ValueError("ArduPlane 只有 QuadPlane（Q_ENABLE=1）的升力电机支持电机测试；固定翼的推进和舵面请用 "
+                             "MANUAL 模式下的遥控输入或 servo_test（只对 SERVOn_FUNCTION 为 0 的输出有效）检查。")
     kind, value = (1, pwm) if pwm is not None else (0, 10 if throttle_pct is None else throttle_pct)
     return live.motor_test(number, kind, value, seconds)
 
 
-@mcp.tool()
+@tool
 def servo_test(channel: Annotated[int, Field(ge=1, le=16)], pwm: Annotated[int, Field(ge=800, le=2200)],
-               hold_s: Annotated[float | None, Field(gt=0, le=30, description="保持几秒后恢复原 PWM；不给则一直保持")] = None) -> dict:
-    """舵机/继电器输出测试（DO_SET_SERVO，Mission Planner 的 Servo Output 页）：把一个输出通道设为指定 PWM，
-    用 SERVO_OUTPUT_RAW 确认。只对 SERVOn_FUNCTION 为 0 或 RCIN 直通的通道有效，常用于云台、抓手、采样器、灯。"""
+               hold_s: Annotated[float | None, Field(gt=0, le=30, description="Restore the previous PWM after this many seconds; omit to hold")] = None) -> dict:
+    """Servo/relay output test (DO_SET_SERVO, Mission Planner's Servo Output page): set one output to a PWM and
+    confirm it from SERVO_OUTPUT_RAW. Works on outputs whose SERVOn_FUNCTION is 0 or RCIN passthrough, such as
+    gimbals, grippers, samplers and lights."""
     return current().servo_test(channel, pwm, hold_s)
 
 
-@mcp.tool()
-def send_command(command: Annotated[str, Field(description="MAV_CMD 名称或编号，如 DO_SET_SERVO、PREFLIGHT_CALIBRATION")],
+@tool
+def send_command(command: Annotated[str, Field(description="MAV_CMD name or number, e.g. DO_SET_SERVO, PREFLIGHT_CALIBRATION")],
                  params: Annotated[list[Value], Field(max_length=7)] = []) -> dict:
-    """发送任意 MAVLink COMMAND_LONG（最多 7 个参数）并返回飞控 ACK 结果。用于其他工具没覆盖的操作。"""
+    """Send any MAVLink COMMAND_LONG (up to 7 params) and return the ACK; for anything the other tools don't cover."""
     return current().generic(missions.command_id(command), params)
 
 
@@ -521,10 +593,10 @@ def mission_result(kind, items, start=None):
     return out
 
 
-@mcp.tool()
+@tool
 def download_mission(mission_type: MissionType = "mission", save_path: LocalPath | None = None) -> dict:
-    """从飞控读取航线（mission）、围栏（fence）或集结点（rally）。mission 的第 0 项是 Home。
-    给 save_path 时同时保存为 Mission Planner .waypoints 文件。
+    """Read the mission, fence or rally points from the autopilot; mission item 0 is Home.
+    With save_path it is also saved as a Mission Planner .waypoints file.
     """
     items = current().mission_download(mission_type)
     out = mission_result(mission_type, items)
@@ -549,16 +621,17 @@ def fill_fence_counts(items):
     return items
 
 
-@mcp.tool()
+@tool
 def upload_mission(items: Annotated[list[dict], Field(max_length=700, description=(
-                       "航点列表，每项如 {\"command\":\"WAYPOINT\",\"lat\":-35.3632,\"lon\":149.1652}；"
-                       "可选 alt、param1-4、frame、autocontinue。常用命令：WAYPOINT、LOITER_TIME(param1 秒)、"
-                       "DO_CHANGE_SPEED(param2 m/s)、RETURN_TO_LAUNCH、DO_SET_SERVO(param1 通道,param2 PWM)、"
-                       "fence 用 FENCE_POLYGON_VERTEX_INCLUSION/EXCLUSION、FENCE_CIRCLE_INCLUSION(param1 半径)，"
-                       "rally 用 RALLY_POINT"))] = [],
+                       "Items such as {\"command\":\"WAYPOINT\",\"lat\":-35.3632,\"lon\":149.1652}; optional "
+                       "alt, param1-4, frame, autocontinue. Common commands: WAYPOINT, LOITER_TIME (param1 s), "
+                       "DO_CHANGE_SPEED (param2 m/s), RETURN_TO_LAUNCH, DO_SET_SERVO (param1 channel, param2 PWM); "
+                       "fence: FENCE_POLYGON_VERTEX_INCLUSION/EXCLUSION, FENCE_CIRCLE_INCLUSION (param1 radius); "
+                       "rally: RALLY_POINT"))] = [],
                    path: LocalPath | None = None, mission_type: MissionType = "mission") -> dict:
-    """上传航线/围栏/集结点并读回核对。items 是不含 Home 的航点（会自动在第 0 项补 Home）；
-    或给 path 上传 Mission Planner .waypoints 文件（文件第 0 行即 Home，按原样上传）。空列表即清空。
+    """Upload a mission, fence or rally points and read them back to verify. items exclude Home (it is added as
+    item 0); or give path to upload a Mission Planner .waypoints file as is (its first row is Home).
+    An empty list clears it.
     """
     live = current()
     if path and items:
@@ -601,22 +674,22 @@ def upload_plan(live, mission_type, plan):
     return out
 
 
-@mcp.tool()
+@tool
 def clear_mission(mission_type: MissionType = "mission") -> dict:
-    """清空飞控上的航线、围栏或集结点。"""
+    """Clear the mission, fence or rally points on the autopilot."""
     return current().mission_clear(mission_type)
 
 
-@mcp.tool()
+@tool
 def set_current_waypoint(seq: Annotated[int, Field(ge=0, le=65535)]) -> dict:
-    """设置 AUTO 模式下一个要执行的航点序号（第 1 项是第一个真实航点）。"""
+    """Set the next mission item for AUTO (1 is the first real waypoint)."""
     return current().mission_set_current(seq)
 
 
-@mcp.tool()
+@tool
 def save_mission_file(items: list[dict], path: LocalPath, mission_type: MissionType = "mission") -> dict:
-    """不连接飞控，把航点列表存为 Mission Planner .waypoints 文件，便于先规划后上传。
-    mission 类型时第一项视为 Home。"""
+    """Save items as a Mission Planner .waypoints file without an autopilot, to plan now and upload later.
+    For a mission the first item is Home."""
     plan = [missions.normalize(item, seq) for seq, item in enumerate(items)]
     if mission_type == "fence":
         plan = fill_fence_counts(plan)
@@ -627,20 +700,21 @@ def save_mission_file(items: list[dict], path: LocalPath, mission_type: MissionT
 Vertex = Annotated[list[Annotated[float, Field(allow_inf_nan=False)]], Field(min_length=2, max_length=2)]
 
 
-@mcp.tool()
+@tool
 def plan_survey(polygon: Annotated[list[Vertex], Field(min_length=3, max_length=100,
-                                                       description="测区顶点 [[lat, lon], ...]，按边界顺序排列")],
-                spacing_m: Annotated[float, Field(ge=0.5, le=2000, description="相邻航线间距，测深/扫测时取声呐或相机覆盖宽度减去重叠")],
-                angle_deg: Annotated[float | None, Field(ge=0, lt=180, description="航线方向（0 为南北向，90 为东西向）；默认沿最长边")] = None,
-                margin_m: Annotated[float, Field(ge=0, le=1000, description="每条航线两端距边界的余量")] = 0,
+                                                       description="Area vertices [[lat, lon], ...] in boundary order")],
+                spacing_m: Annotated[float, Field(ge=0.5, le=2000, description="Distance between lines; for sonar or camera surveys, the swath width minus overlap")],
+                angle_deg: Annotated[float | None, Field(ge=0, lt=180, description="Line direction (0 north-south, 90 east-west); default along the longest edge")] = None,
+                margin_m: Annotated[float, Field(ge=0, le=1000, description="Margin from the boundary at both ends of each line")] = 0,
                 speed_ms: Annotated[float | None, Field(gt=0, le=50)] = None,
-                alt_m: Annotated[float, Field(ge=-100, le=10000, description="相对 Home 高度，船和车忽略")] = 0,
+                alt_m: Annotated[float, Field(ge=-100, le=10000, description="Altitude above Home; ignored by boats and rovers")] = 0,
                 return_home: bool = False,
                 save_path: LocalPath | None = None,
                 upload: bool = False) -> dict:
-    """测区航线（类似 Mission Planner 的 Survey Grid）：在多边形内生成平行往返的“割草机”航线，用于测深、扫测、巡检。
-    已连接时从离船最近的角开始。默认只返回航点预览；给 save_path 存成 .waypoints，upload=true 上传到飞控并读回核对。
-    speed_ms 会在开头插入 DO_CHANGE_SPEED，return_home 在末尾加返航。"""
+    """Survey grid (like Mission Planner's Survey Grid): back-and-forth "lawnmower" lines inside a polygon for
+    bathymetry, scanning or inspection. When connected it starts at the corner nearest the vehicle. Returns a
+    preview by default; save_path saves a .waypoints file, upload=true uploads and verifies it. speed_ms adds
+    DO_CHANGE_SPEED at the start, return_home adds RTL at the end."""
     start = home = None
     if session:
         home = session.home()
@@ -681,22 +755,23 @@ def board_for(port, baud, action="读取日志"):
             yield board
 
 
-@mcp.tool()
+@tool
 def list_board_logs(port: Port | None = None, baud: Baud = 57600,
                     offset: Annotated[int, Field(ge=0, le=4294967295)] = 0) -> dict:
-    """列出飞控 SD 卡 /APM/LOGS 的日志（须上锁）。省略 port 时使用实时连接。
-    首次 offset 取 0，之后使用 next_offset，到 null 为止。
+    """List the onboard logs in /APM/LOGS (disarmed). Without port the live link is used.
+    Start with offset 0, then pass next_offset until it is null.
     """
     with board_for(port, baud) as board:
         return directory(board, offset)
 
 
-@mcp.tool()
+@tool
 def download_board_log(filename: Annotated[str, Field(pattern=r"^[0-9]{1,10}\.[bB][iI][nN]$")],
                        port: Port | None = None, baud: Baud = 57600,
                        seconds: Annotated[int, Field(ge=1, le=25)] = 15) -> dict:
-    """从已上锁的飞控下载已结束的日志，省略 port 时使用实时连接。seconds 是本次读取时间预算。
-    complete 为 false 时重复调用续传，true 时返回已通过飞控 CRC 校验的本地路径。
+    """Download a finished onboard log from a disarmed autopilot (live link without port). seconds is the time
+    budget of this call; while complete is false call again to resume; when true, the local path has passed the
+    autopilot's CRC check.
     """
     with board_for(port, baud) as board:
         return download(board, filename, LOGS, seconds)
@@ -704,16 +779,16 @@ def download_board_log(filename: Annotated[str, Field(pattern=r"^[0-9]{1,10}\.[b
 
 # ---------------- onboard files (MAVFTP) ----------------
 RemotePath = Annotated[str, Field(min_length=1, max_length=200, description=(
-    "飞控上的路径，如 /APM/scripts/rudder.lua；只写文件名（如 rudder.lua）时放在 scripts 目录"))]
+    "Path on the autopilot, e.g. /APM/scripts/rudder.lua; a bare file name goes in the scripts folder"))]
 FILE_LIMIT = 2 * 2**20
 TEXT_TYPES = {".lua", ".txt", ".param", ".parm", ".json", ".csv", ".log", ".cfg", ".waypoints", ".md"}
 
 
-@mcp.tool()
+@tool
 def list_board_files(path: RemotePath | None = None, offset: Annotated[int, Field(ge=0, le=4294967295)] = 0,
                      port: Port | None = None, baud: Baud = 57600) -> dict:
-    """列出飞控 SD 卡上的文件和目录（MAVFTP，须上锁）。不给 path 时列 Lua 脚本目录 /APM/scripts（SITL 为 scripts）；
-    / 为根目录，/APM 下有 LOGS、scripts 等。首次 offset 取 0，之后用 next_offset 翻页。"""
+    """List files and folders on the autopilot's SD card (MAVFTP, disarmed). Without path it lists the Lua scripts
+    folder /APM/scripts (scripts on SITL); / is the root, /APM holds LOGS, scripts and more. Page with next_offset."""
     with board_for(port, baud, "访问飞控文件") as board:
         if path is None:
             folder = flightlog.find_dir(board, flightlog.SCRIPT_DIRS)
@@ -725,12 +800,12 @@ def list_board_files(path: RemotePath | None = None, offset: Annotated[int, Fiel
         return flightlog.list_dir(board, folder, offset)
 
 
-@mcp.tool()
+@tool
 def download_board_file(path: RemotePath, save_path: LocalPath | None = None,
                         seconds: Annotated[int, Field(ge=1, le=60)] = 25,
                         port: Port | None = None, baud: Baud = 57600) -> dict:
-    """从飞控 SD 卡下载一个文件（最大 2 MB，须上锁），按飞控端 CRC32 校验后保存到本机。
-    Lua 脚本等文本文件同时在 text 中返回内容。日志请用 download_board_log。"""
+    """Download one file (up to 2 MB, disarmed) from the SD card, checked against the autopilot's CRC32. Text files
+    such as Lua scripts are also returned in text. For logs use download_board_log."""
     with board_for(port, baud, "访问飞控文件") as board:
         remote = flightlog.resolve(board, path)
         data = flightlog.read_file(board, remote, seconds, FILE_LIMIT)
@@ -746,14 +821,14 @@ def download_board_file(path: RemotePath, save_path: LocalPath | None = None,
     return out
 
 
-@mcp.tool()
+@tool
 def upload_board_file(path: RemotePath, local_path: LocalPath | None = None,
                       text: Annotated[str | None, Field(max_length=200000)] = None,
                       seconds: Annotated[int, Field(ge=1, le=60)] = 30,
                       port: Port | None = None, baud: Baud = 57600) -> dict:
-    """把本机文件（local_path）或直接给出的文本内容（text，如一段 Lua 脚本）写到飞控 SD 卡（须上锁），
-    同名文件会被覆盖，写完按飞控端 CRC32 核对。Lua 脚本需 SCR_ENABLE=1，上传后重启飞控或
-    send_command SCRIPTING [3]（重启脚本引擎）才会运行；用 get_live_messages 看脚本输出和报错。"""
+    """Write a local file (local_path) or text (e.g. a Lua script) to the SD card (disarmed), replacing a file of the
+    same name, and verify it by the autopilot's CRC32. Lua needs SCR_ENABLE=1 and runs after a reboot or
+    send_command SCRIPTING [3]; deploy_lua_script does all of this in one step."""
     if (local_path is None) == (text is None):
         raise ValueError("local_path 和 text 二选一。")
     data = absolute(local_path).read_bytes() if local_path else text.encode("utf-8")
@@ -775,16 +850,17 @@ LOW_MEMORY = 40 * 1024  # below this, on F4 boards, tasks that start a thread la
 SCRIPT_WORDS = ("lua", "script")
 
 
-@mcp.tool()
+@tool
 def deploy_lua_script(local_path: LocalPath | None = None,
                       text: Annotated[str | None, Field(max_length=200000)] = None,
                       name: Annotated[str | None, Field(pattern=r"^[A-Za-z0-9_.\-]{1,60}\.lua$", description=(
-                          "飞控上的脚本文件名；给 local_path 时默认用本机文件名"))] = None,
+                          "Script file name on the autopilot; defaults to the local file name"))] = None,
                       enable_scripting: bool = True,
                       wait_s: Annotated[int, Field(ge=20, le=180)] = 90) -> dict:
-    """一步部署 Lua 脚本（须上锁，走实时连接）：需要时把 SCR_ENABLE 设为 1，确保 scripts 目录存在，上传并按飞控端
-    CRC32 校验，重启飞控并等参数重新收齐，然后报告脚本报错、重启后的飞控消息、脚本新增的参数（如 param:add_table
-    建的参数，可在全部参数表里修改）和飞控剩余内存。内存紧张时提醒罗盘校准可能开不了线程。"""
+    """Deploy a Lua script in one step (disarmed, live link): set SCR_ENABLE=1 if needed, make sure the scripts
+    folder exists, upload with a CRC32 check, reboot and wait for the parameter table, then report script errors,
+    the messages after the reboot, parameters the script added (e.g. via param:add_table, editable in the full
+    parameter list) and free memory, warning when it is too low for compass calibration to start its thread."""
     live = current()
     if (local_path is None) == (text is None):
         raise ValueError("local_path 和 text 二选一。")
@@ -842,28 +918,28 @@ def deploy_lua_script(local_path: LocalPath | None = None,
     return out
 
 
-@mcp.tool()
+@tool
 def delete_board_file(path: RemotePath, directory: bool = False,
                       port: Port | None = None, baud: Baud = 57600) -> dict:
-    """删除飞控 SD 卡上的一个文件（须上锁，不可恢复）。directory=true 删除空目录。"""
+    """Delete one file from the SD card (disarmed, permanent). directory=true removes an empty folder."""
     with board_for(port, baud, "删除飞控文件") as board:
         remote = flightlog.resolve(board, path)
         flightlog.remove(board, remote, directory)
     return {"deleted": remote}
 
 
-@mcp.tool()
+@tool
 def make_board_dir(path: RemotePath, port: Port | None = None, baud: Baud = 57600) -> dict:
-    """在飞控 SD 卡上创建目录（须上锁），如 /APM/scripts。目录已存在时 created 为 false。"""
+    """Create a folder on the SD card (disarmed), e.g. /APM/scripts; created is false if it already exists."""
     with board_for(port, baud, "写入飞控文件") as board:
         remote = flightlog.remote_path(path)
         return {"path": remote, "created": flightlog.make_dir(board, remote)}
 
 
 # ---------------- local log analysis ----------------
-@mcp.tool()
+@tool
 def list_local_logs() -> list[dict]:
-    """列出本机日志：下载的飞控 .BIN（MPMCP_LOG_DIR，默认为数据目录）和 start_live 录的 .tlog（数据目录 tlogs）。"""
+    """List local logs: downloaded .BIN files (MPMCP_LOG_DIR, default the data folder) and .tlog files from start_live."""
     found = {p.resolve() for folder in (LOGS, DATA / "tlogs") if folder.exists()
              for pattern in ("*.BIN", "*.bin", "*.tlog") for p in folder.glob(pattern)}
     files = sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
@@ -872,59 +948,62 @@ def list_local_logs() -> list[dict]:
              "modified": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(p.stat().st_mtime))} for p in files[:100]]
 
 
-@mcp.tool()
+@tool
 def log_overview(path: LocalPath) -> dict:
-    """看 .BIN 或 .tlog 日志全貌：时长、开始时间、固件、模式切换、解锁/上锁、错误码、飞控消息、GPS 与电池统计、
-    航程，以及日志里的所有消息类型和字段（供 log_series / plot_log 选字段）。tlog 还给出数传丢包率和信号强度。"""
+    """Overview of a .BIN or .tlog: duration, start time, firmware, mode changes, arming, error codes, messages,
+    GPS and battery statistics, distance, and every message type and field (for log_series / plot_log).
+    A .tlog also gives radio packet loss and signal strength."""
     return logtools.overview(absolute(path))
 
 
-@mcp.tool()
+@tool
 def log_series(path: LocalPath,
-               fields: Annotated[list[str], Field(min_length=1, max_length=12, description="如 GPS.Spd、BAT.Volt、RCOU.C3、XKF1[0].Roll；.tlog 用 MAVLink 名，如 VFR_HUD.groundspeed、SYS_STATUS.voltage_battery")],
+               fields: Annotated[list[str], Field(min_length=1, max_length=12, description="e.g. GPS.Spd, BAT.Volt, RCOU.C3, XKF1[0].Roll; for .tlog use MAVLink names such as VFR_HUD.groundspeed, SYS_STATUS.voltage_battery")],
                start_s: float | None = None, end_s: float | None = None,
                max_points: Annotated[int, Field(ge=2, le=2000)] = 200) -> dict:
-    """读取 .BIN 或 .tlog 字段的时间序列（相对日志开始的秒数），返回单位、说明、最小/最大/平均值和降采样数据点。"""
+    """Time series of .BIN or .tlog fields (seconds from log start) with units, descriptions, min/max/mean and
+    downsampled points."""
     summary, _ = logtools.series(absolute(path), fields, start_s, end_s, max_points)
     return summary
 
 
-@mcp.tool()
+@tool
 def log_parameters(path: LocalPath, search: str = "") -> dict:
-    """读取日志里记录的参数（可按名称片段筛选），用于事后核对当时的参数。tlog 里是连接时同步到的参数。"""
+    """Parameters recorded in a log, filtered by name fragment; for a .tlog, those synced while connected."""
     values = logtools.parameters(absolute(path), search)
     return {"count": len(values), "parameters": values}
 
 
-@mcp.tool()
+@tool
 def plot_log(path: LocalPath,
              fields: Annotated[list[str], Field(min_length=1, max_length=12)],
              start_s: float | None = None, end_s: float | None = None):
-    """把日志字段画成曲线图（同单位的画在同一栏），返回图片和保存路径。"""
+    """Plot log fields (fields with the same unit share a panel); returns the image and its saved path."""
     out = DATA / "plots" / f"{Path(path).stem}-{stamp()}.png"
     stats = logtools.plot(absolute(path), fields, out, start_s, end_s)
     return [Image(path=out), {"path": str(out), "stats": stats}]
 
 
-@mcp.tool()
+@tool
 def plot_log_track(path: LocalPath):
-    """把 .BIN 或 .tlog 的 GPS 航迹画在经纬度图上（颜色表示航速），叠加任务航点和模式切换位置。"""
+    """Plot the GPS track of a .BIN or .tlog coloured by speed, with mission waypoints and mode changes."""
     out = DATA / "plots" / f"{Path(path).stem}-track-{stamp()}.png"
     stats = logtools.plot_track(absolute(path), out)
     return [Image(path=out), {"path": str(out), **stats}]
 
 
-@mcp.tool()
+@tool
 def diagnose_log(path: LocalPath) -> dict:
-    """日志自动诊断（类似 Mission Planner 的 Auto Analysis）：逐项检查振动与削顶、罗盘（磁场、偏移、电机电流干扰）、
-    GPS（定位丢失、跳点、星数、HDOP）、EKF 创新比、电池压降与内阻、飞控供电 Vcc、CPU 与主循环、错误码和失控保护。
-    每项给出 OK/WARN/FAIL/NA、一句结论和数值依据。只支持飞控 .BIN（tlog 采样率太低）。"""
+    """Automatic log diagnosis (like Mission Planner's Auto Analysis): vibration and clipping, compass (field,
+    offsets, motor-current interference), GPS (fix loss, glitches, satellites, HDOP), EKF innovations, battery sag
+    and resistance, board Vcc, CPU and loop time, error codes and failsafes. Each check gives OK/WARN/FAIL/NA,
+    a one-line verdict and the numbers behind it. Onboard .BIN logs only (a .tlog is sampled too slowly)."""
     return diagnose(absolute(path))
 
 
-@mcp.tool()
+@tool
 def analyze_log(path: LocalPath) -> dict:
-    """读取本地 .BIN 或 .tlog，汇总 GPS、罗盘偏移及校准和解锁提示（罗盘排查专用）。"""
+    """Summarise GPS, compass offsets, calibration and arming messages from a local .BIN or .tlog (compass troubleshooting)."""
     with contextlib.redirect_stdout(sys.stderr):
         return summarize(absolute(path))
 

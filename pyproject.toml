@@ -1,6 +1,6 @@
 [project]
 name = "missionplanner-mcp"
-version = "0.6.0"
+version = "0.7.0"
 description = "MCP server that gives AI assistants Mission Planner-style control of ArduPilot vehicles: telemetry, parameters, missions and survey grids, guided control, preflight checks, calibration and motor tests, onboard files, tlog recording and log diagnosis"
 readme = "README.md"
 license = "GPL-3.0-only"
