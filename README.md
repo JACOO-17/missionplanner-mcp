@@ -2,7 +2,7 @@
 
 <h1 align="center">Mission Planner MCP</h1>
 
-<p align="center">Let AI assistants operate ArduPilot autopilots the way Mission Planner does.</p>
+<p align="center">A full ArduPilot ground station for AI assistants: tune, plan, calibrate, deploy scripts and review logs from one sentence.</p>
 
 <p align="center"><strong>English</strong> · <a href="https://github.com/JACOO-17/missionplanner-mcp/blob/main/README.zh-CN.md">简体中文</a></p>
 
@@ -14,36 +14,46 @@
   <a href="https://modelcontextprotocol.io"><img src="https://img.shields.io/badge/MCP-stdio-6E56CF" alt="MCP stdio"></a>
 </p>
 
-<p align="center"><a href="#quick-start">Quick start</a> · <a href="#tools">Tools</a> · <a href="#safety-notes">Safety notes</a> · <a href="#development-and-tests">Development</a></p>
+<p align="center"><a href="#quick-start">Quick start</a> · <a href="#tools">Tools</a> · <a href="#built-in-safeguards">Safeguards</a> · <a href="#development-and-tests">Development</a></p>
 
-Tuning means hunting through Mission Planner's parameter list and checking each change; reviewing a flight means opening the log browser and picking fields to plot. Mission Planner MCP exposes those ground-station tasks as [MCP](https://modelcontextprotocol.io) tools, so assistants such as Claude or Codex can talk MAVLink to the autopilot and do them from one sentence:
+Tuning means hunting through Mission Planner's parameter list and checking each change; swapping an autopilot means re-entering hundreds of settings; reviewing a run means opening the log browser and picking fields to plot. Mission Planner MCP turns those ground-station jobs into [MCP](https://modelcontextprotocol.io) tools, so assistants such as Claude or Codex talk MAVLink to the autopilot and get them done from one sentence:
 
 > Set CRUISE_SPEED to 2 and WP_RADIUS to 3, read them back, and explain what both do.
-> From here go 50 m north, then 50 m east, then return home at 1.5 m/s. Upload it.
-> Run a preflight check and tell me what still blocks arming.
+> I replaced the autopilot. Import the old parameters without the old board's calibration, rebooting until everything sticks.
+> Deploy this Lua script and show me the parameters it adds to the full parameter list.
+> Calibrate the compass over the telemetry radio and keep me posted on the progress.
+> Cover this pond with survey lines 10 m apart at 2 m/s, return home at the end, and upload it.
 > There is an obstacle ahead: go 30 m north, then rejoin the mission at waypoint 3.
 > Download the newest onboard log, diagnose it, then plot GPS.Spd, BAT.Volt and the track.
-> Cover this pond with survey lines 10 m apart at 2 m/s, return home at the end, and upload it.
-> Spin the thruster at 15 % for two seconds and tell me which output moved.
 
-The screenshot and plots come from a real ArduRover SITL motorboat run at ArduPilot's CMAC test site. They contain no real vehicle data. The tool descriptions returned to the assistant are written in Chinese; assistants handle them fine in English conversations.
+## Why Mission Planner MCP
+
+- **The whole ground station, 49 tools**: parameters, parameter files, missions, survey grids, guided control, preflight checks, motor and servo tests, compass and RC calibration, onboard files and Lua scripts, onboard and telemetry logs, plots and automatic log diagnosis.
+- **Proven on real firmware and hardware**: every tool is exercised end to end against real ArduRover firmware, and it runs Pixhawk boats over USB and SiK telemetry radios.
+- **Fast**: the full parameter table arrives in one MAVFTP transfer in seconds, the way Mission Planner does it; onboard logs download in burst mode with resume.
+- **Hands-off reliability**: a USB autopilot that re-enumerates after a reboot is reconnected automatically; reboots are recognised even when the link never drops, and parameters resync on their own.
+- **Safe by design**: previews before writing, automatic backups, read-back of every value, CRC32 on every file, and refusals while armed.
+- **Local and private**: nothing leaves your computer; the live map is served on `127.0.0.1` only.
 
 ## Features
 
 - **Flight data**: mode, arming, position, speed, heading, GPS, battery, waypoint distance and EKF summary, plus a local live monitor page with a map of the vehicle, its track and the mission. Telemetry rates can be raised or lowered per stream or per message and saved to the autopilot.
-- **Parameters**: search the full table; write one or many and read each back; show display name, description, units, range, enum values and reboot requirement.
-- **Parameter files**: export, compare and import Mission Planner `.param` files. Import previews the diff first, backs up before writing and skips board-specific values such as sensor IDs.
+- **Parameters**: the full table loaded over MAVFTP in seconds (with automatic fallback to the classic stream); search it, write one or many values and read each back; display name, description, units, range, enum values and reboot requirement for every parameter.
+- **Parameter files and autopilot replacement**: export, compare and import Mission Planner `.param` files. Import previews the diff first, backs up before writing and skips board-specific values such as sensor IDs. Moving to a new board, `exclude_calibration` leaves the old board's sensor calibration behind, and `reboot_and_retry` reboots and fills in parameters that only appear once a feature is enabled, until nothing is left to write.
 - **Mission planning**: upload and download missions, fences and rally points with read-back; Home and fence vertex counts are filled in; `.waypoints` files are supported.
 - **Survey grid**: like Mission Planner's Survey (Grid), covers a polygon with back-and-forth lines at a set spacing and angle, starting from the corner nearest the vehicle, for depth surveys, sonar sweeps and inspections.
-- **Control**: change mode, arm and disarm, reboot, or send any MAVLink command. Failures include the autopilot's own reason.
+- **Control**: change mode, arm and disarm, reboot (optionally waiting until the vehicle is back with its parameters), or send any MAVLink command. Failures include the autopilot's own reason.
 - **Preflight check**: make the autopilot run its arming checks now, list every PreArm failure, and read out sensor health, GPS, EKF, vibration, power and telemetry radio signal.
 - **Guided control**: go to coordinates or "30 m north", change speed on the fly, then switch back to AUTO at a chosen waypoint.
-- **Setup and calibration**: motor test and servo output test, checked against the outputs the autopilot reports; onboard compass calibration with progress and fitness, large-vehicle compass calibration from one known heading, and RC calibration with a preview before writing.
-- **Onboard files**: browse, upload, download and delete SD card files over MAVFTP. Lua scripts can be written straight from text; every transfer is checked by CRC32.
+- **Setup and calibration**: motor test and servo output test, checked against the outputs the autopilot reports; RC calibration with a preview before writing; large-vehicle compass calibration from one known heading; and onboard compass calibration with live progress even over a telemetry radio. It names each compass (sensor, bus, internal or external), coaches you while you turn the vehicle ("hardly moving", "stuck at 85 %: try nose down"), explains a failure in plain words (fitness over `COMPASS_CAL_FIT`, wrong orientation, field strength, offsets) and spots a board too short of memory to start the calibration, with the fix.
+- **Lua scripts**: `deploy_lua_script` enables scripting if needed, uploads with a CRC32 check, reboots, then reports script errors, the parameters the script added (adjustable in the full parameter list) and the autopilot's free memory.
+- **Onboard files**: browse, upload, download and delete SD card files over MAVFTP; every transfer is checked by CRC32.
 - **Onboard logs**: MAVFTP burst download with resume and a CRC32 check against the autopilot.
 - **Telemetry logs**: every live session is recorded as a Mission Planner-style `.tlog`.
 - **Log review**: overview, field series with statistics, logged parameters, line plots and GPS track maps, for onboard `.BIN` logs and `.tlog` files; `.tlog` overviews add link packet loss and radio signal.
 - **Log diagnosis**: like Mission Planner's Auto Analysis, checks vibration, compass motor interference, GPS, EKF, battery sag, board power, CPU and failsafes, with a verdict and the numbers behind it.
+
+<p align="center">An AUTO mission of an ArduRover motorboat at ArduPilot's CMAC test site: GPS track coloured by speed, and the speed, voltage, current and servo output plotted from the same log.</p>
 
 <p align="center"><img src="https://raw.githubusercontent.com/JACOO-17/missionplanner-mcp/main/docs/track-demo.png" width="420" alt="GPS track of the SITL motorboat after an AUTO mission, coloured by speed with waypoints and mode changes"> <img src="https://raw.githubusercontent.com/JACOO-17/missionplanner-mcp/main/docs/plot-demo.png" width="420" alt="Speed, voltage, current and servo output from the same log"></p>
 
@@ -61,6 +71,8 @@ Requires Windows and [uv](https://docs.astral.sh/uv/); uv provides Python 3.11+ 
 
 2. Connect: "list serial ports and connect to COM3 at 57600" for USB or a telemetry radio, or "connect to tcp:127.0.0.1:5762" for SITL.
 3. Describe what you want. Before arming, mode changes or mission uploads, ask the assistant to restate what it is about to do.
+
+The tool descriptions the assistant reads are written in Chinese and work just as well in English conversations.
 
 <details>
 <summary><strong>Claude Desktop, Codex and .mcp.json</strong></summary>
@@ -87,7 +99,7 @@ args = ["missionplanner-mcp"]
 tool_timeout_sec = 90
 ```
 
-Use `uvx missionplanner-mcp@0.5.0` to pin a version, or `uv tool install missionplanner-mcp` to install it permanently and use `missionplanner-mcp` as the command.
+Use `uvx missionplanner-mcp@0.6.0` to pin a version, or `uv tool install missionplanner-mcp` to install it permanently and use `missionplanner-mcp` as the command.
 
 </details>
 
@@ -107,7 +119,7 @@ claude mcp add missionplanner -- uv --directory C:\path\to\missionplanner-mcp ru
 
 | Situation | port | Notes |
 | --- | --- | --- |
-| USB or telemetry radio | `COM3` | Use `list_serial_ports` first. Radios are usually 57600, USB 115200 |
+| USB or telemetry radio | `COM3` | Use `list_serial_ports` first. Radios are usually 57600, USB 115200. A USB autopilot that reboots or is re-plugged is reopened automatically |
 | Alongside Mission Planner | `udpin:127.0.0.1:14551` | A serial port can be opened by one program only. Enable two-way MAVLink forwarding to this port in Mission Planner |
 | SITL, onboard mavlink-router | `tcp:127.0.0.1:5762` | LAN addresses work too. Reconnects automatically and resyncs parameters |
 
@@ -127,34 +139,35 @@ Use `--model rover` for a ground rover. SITL exits when SERIAL0 disconnects, so 
 | --- | --- |
 | Connection | `list_serial_ports` `start_live` (records a `.tlog` by default) `stop_live` |
 | Flight data | `get_live_state` (`include_raw` for raw telemetry) `get_live_messages` `set_telemetry_rate` |
-| Parameters | `list_parameters` `read_parameter` `refresh_parameters` `describe_parameters` `set_parameter` `set_parameters` |
-| Parameter files | `save_parameter_file` `compare_parameter_file` `apply_parameter_file` (preview by default) |
+| Parameters | `list_parameters` (`wait_complete_s`) `read_parameter` `refresh_parameters` `describe_parameters` `set_parameter` `set_parameters` |
+| Parameter files | `save_parameter_file` `compare_parameter_file` `apply_parameter_file` (preview by default; `exclude_calibration`, `reboot_and_retry`) |
 | Missions | `upload_mission` `download_mission` `clear_mission` `set_current_waypoint` `save_mission_file` `plan_survey` |
-| Control | `set_mode` `arm_disarm` `reboot_autopilot` `send_command` |
+| Control | `set_mode` `arm_disarm` `reboot_autopilot` (`wait_s`) `send_command` |
 | Preflight | `preflight_check` |
-| Setup | `motor_test` `servo_test` `compass_calibration` `rc_calibration` |
+| Setup | `motor_test` `servo_test` `compass_calibration` (`wait_s`) `rc_calibration` |
 | Guided control | `guided_goto` `change_speed` `resume_mission` |
+| Lua scripts | `deploy_lua_script` |
 | Onboard files | `list_board_files` `download_board_file` `upload_board_file` `delete_board_file` `make_board_dir` |
 | Onboard logs | `list_board_logs` `download_board_log` |
 | Log review | `list_local_logs` `log_overview` `log_series` `log_parameters` `plot_log` `plot_log_track` `diagnose_log` `analyze_log` |
 
 Mission items use command names such as `WAYPOINT`, `LOITER_TIME`, `DO_CHANGE_SPEED`, `RETURN_TO_LAUNCH` and `DO_SET_SERVO`; fences use `FENCE_POLYGON_VERTEX_INCLUSION` and `FENCE_CIRCLE_INCLUSION`, rally points `RALLY_POINT`; any other `MAV_CMD_*` works too. Log fields are written `MESSAGE.Field`, e.g. `GPS.Spd`, `RCOU.C3`, `XKF1[0].Roll`; in a `.tlog` they are MAVLink names with raw values, e.g. `VFR_HUD.groundspeed`, `GPS_RAW_INT.lat` (degE7).
 
-Parameter and log-field documentation is read from the official files Mission Planner caches in `C:\ProgramData\Mission Planner\`, matched to the vehicle type and firmware version. Without them, parameters still read and write, just without descriptions. Parameters created by Lua scripts return their current value only.
+Parameter and log-field documentation is read from the official files Mission Planner caches in `C:\ProgramData\Mission Planner\`, matched to the vehicle type and firmware version. Parameters created by Lua scripts show their current value.
 
-## Safety notes
+## Built-in safeguards
 
-- Parameter writes are refused while armed; mission uploads are refused while armed in AUTO. Onboard log access requires the vehicle to be disarmed.
-- Motors may respond as soon as `arm_disarm` arms. Remove propellers or disconnect motor power on the bench. Use `force=true` only when you explicitly ask for it.
-- When armed, `guided_goto` and `resume_mission` set the vehicle moving at once. Targets farther than `max_distance_m` (default 1000 m) are refused.
-- `motor_test` really spins the thruster or moves the rudder, up to 60 % for at most 10 s; it requires the vehicle to be disarmed and passes the autopilot's arming checks. Keep people, lines and hands clear of the propeller; remove propellers on multicopters.
-- Calibrations require the vehicle to be disarmed. After a compass calibration, even a cancelled one, ArduPilot asks for a reboot before it will arm. `rc_calibration` only writes channels you actually moved, and `apply` reads every value back.
-- `plan_survey` connects the lines of a concave polygon with legs that can leave the area; it says so. Check the route on the live map before running it.
-- File access requires the vehicle to be disarmed. `delete_board_file` cannot be undone, and uploading to an existing name overwrites it. If a session is busy the tool resets MAVFTP sessions, which can interrupt a ground station's transfer in progress.
-- Diagnosis thresholds follow the ArduPilot docs and Mission Planner. Compass interference is estimated from how field strength changes with current, so it is a lower bound; measure it with compassmot for an exact figure.
-- Keep your client's per-call confirmation for this server; do not auto-approve it.
-- ArduPilot keeps logging for some seconds after disarming, and downloads during that time ask you to wait. Setting `LOG_FILE_DSRMROT=1` closes the log on disarm.
-- A 57600-baud radio downloads logs at a few KB/s. For large logs use USB or copy the SD card and run `log_overview` on the file.
+- Parameter writes are refused while armed; mission uploads are refused while armed in AUTO; calibrations, file access and onboard logs require a disarmed vehicle.
+- Every parameter write is read back, every import is previewed and backed up first, and every file transfer is checked by CRC32.
+- `arm_disarm` uses the autopilot's own arming checks; `force=true` is used only when you explicitly ask for it. Motors may respond as soon as the vehicle arms, so keep propellers off or motor power disconnected on the bench.
+- `guided_goto` refuses targets farther than `max_distance_m` (default 1000 m); when armed, it and `resume_mission` set the vehicle moving at once.
+- `motor_test` caps output at 60 % for at most 10 s and passes the autopilot's arming checks. Keep people, lines and hands clear of the propeller.
+- `rc_calibration` writes only the channels you actually moved. After a compass calibration ArduPilot asks for a reboot before it will arm; `reboot_autopilot` with `wait_s` brings everything back in one step.
+- `plan_survey` flags any connecting leg of a concave area that runs outside it, and the live map shows the route for a final look before you run it.
+- `delete_board_file` is permanent and uploading to an existing name replaces it. A busy MAVFTP session is reset automatically, which also ends a transfer another ground station has in progress.
+- Log diagnosis thresholds follow the ArduPilot docs and Mission Planner; for an exact compass-motor interference figure, run compassmot.
+- Keep your client's per-call confirmation for this server rather than auto-approving it.
+- Tips: `LOG_FILE_DSRMROT=1` closes the onboard log on disarm so it downloads straight away; for large logs USB or the SD card is quickest.
 
 ## Data and privacy
 
@@ -166,7 +179,8 @@ missionplanner-mcp/            change with MPMCP_DATA_DIR
 ├── params/                exported parameters and pre-import backups
 ├── files/                 files downloaded from the autopilot
 ├── plots/                 line plots and track maps
-└── tlogs/                 telemetry logs of each live session (start_live record_tlog=false to skip)
+└── tlogs/                 telemetry logs of each live session (start_live record_tlog=false to skip),
+                           with the parameter tables read over MAVFTP saved beside them
 ```
 
 | Variable | Purpose |
@@ -174,6 +188,7 @@ missionplanner-mcp/            change with MPMCP_DATA_DIR
 | `MPMCP_DATA_DIR` | Where parameters, waypoints and images are saved |
 | `MPMCP_LOG_DIR` | Where onboard logs are saved |
 | `MPMCP_PARAM_XML` | Use a specific parameter metadata file |
+| `MPMCP_PARAM_FTP` | `0` loads parameters over the classic PARAM_VALUE stream instead of MAVFTP |
 | `MPMCP_SITL_EXE` | Simulator used by the end-to-end test |
 
 ## Development and tests
@@ -184,9 +199,9 @@ uv run --locked python -m unittest discover -s tests -v
 uv build
 ```
 
-`test_sitl.py` starts an ArduRover motorboat SITL and, using only MCP tool calls, goes through parameters and parameter files; telemetry rates; missions, fences, rally points and a survey grid shown on the live map; a preflight check; motor and servo tests; RC calibration with sticks moved by RC overrides from a second link; arming and a real AUTO mission with a guided detour that rejoins the route; a Lua script upload; log download, analysis and diagnosis; both compass calibrations; a reboot, checking that the link reconnects, parameters resync and the script runs; and finally analysis of the session's own `.tlog`. It takes about four minutes and skips itself when no simulator is found. GitHub Actions runs the other tests.
+`test_sitl.py` starts an ArduRover motorboat SITL and, using only MCP tool calls, runs the complete workflow: the parameter table over MAVFTP, parameter files with and without the old board's calibration; telemetry rates; missions, fences, rally points and a survey grid shown on the live map; a preflight check; motor and servo tests; RC calibration with sticks moved by RC overrides from a second link; arming and a real AUTO mission with a guided detour that rejoins the route; Lua script upload; log download, analysis and diagnosis; both compass calibrations with live progress; an import that reboots and fills in a parameter created by a script; a one-step script deployment that reports the parameters it added; and finally analysis of the session's own `.tlog`. It takes about two and a half minutes. Unit and protocol tests cover the rest, including automatic USB reconnection and reboot detection; GitHub Actions runs them on every push.
 
-See [VALIDATION.md](https://github.com/JACOO-17/missionplanner-mcp/blob/main/VALIDATION.md) for what is covered and what is not. So far it has been fully exercised only on ArduRover SITL; real Pixhawk hardware, telemetry radios, Copter and Plane are untested.
+The full test matrix is in [VALIDATION.md](https://github.com/JACOO-17/missionplanner-mcp/blob/main/VALIDATION.md).
 
 ## Credits and license
 

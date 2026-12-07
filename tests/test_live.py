@@ -73,13 +73,11 @@ class LiveProtocolTests(unittest.TestCase):
 
                 start = await call("start_live", {"port": f"udpin:127.0.0.1:{port}"})
                 self.assertTrue(start["online"])
-                for _ in range(30):
-                    table = await call("list_parameters")
-                    if table["complete"]:
-                        break
-                    await asyncio.sleep(.1)
+                # No AUTOPILOT_VERSION with the MAVFTP capability: the table comes over the PARAM_VALUE stream.
+                table = await call("list_parameters", {"wait_complete_s": 15})
                 self.assertEqual([r["name"] for r in table["rows"]], list(params))
                 self.assertTrue(table["complete"])
+                self.assertTrue((await call("get_live_state"))["parameter_source"].startswith("stream"))
                 self.assertEqual((await call("list_parameters", {"search":"MODE"}))["matched"], 1)
                 events = await call("get_live_messages", {"max_severity":4})
                 self.assertIn("Test warning", [e["text"] for e in events["events"]])

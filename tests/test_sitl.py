@@ -51,12 +51,24 @@ LUA = """function update()
 end
 return update()
 """
+LUA_TABLE = """assert(param:add_table(48, "MPT_", 2), "MPT table")
+assert(param:add_param(48, 1, "GAIN", 1.5), "MPT_GAIN")
+"""
+LUA_DEPLOY = """assert(param:add_table(49, "MPU_", 1), "MPU table")
+assert(param:add_param(49, 1, "ON", 1), "MPU_ON")
+function update()
+  gcs:send_text(6, "deployed by mpmcp")
+  return update, 1000
+end
+return update()
+"""
 
 
 @unittest.skipUnless(SITL, "ArduRover SITL not found; set MPMCP_SITL_EXE")
 class SitlTests(unittest.TestCase):
     def test_full_ground_station_workflow(self):
         work = Path(tempfile.mkdtemp(prefix="mpmcp-sitl-"))
+        started = time.strftime("%Y-%m-%dT%H:%M:%S")
         sim = subprocess.Popen([str(SITL), "--model", "motorboat", "--speedup", "1", "-w", "-I", "1",
                                 "--home", f"{HOME[0]},{HOME[1]},20,0",
                                 "--serial0", "udpclient:127.0.0.1:14598"],
@@ -68,6 +80,12 @@ class SitlTests(unittest.TestCase):
             # A reboot re-execs the cygwin SITL as a child process; kill the whole tree.
             subprocess.run(["taskkill", "/PID", str(sim.pid), "/T", "/F"], capture_output=True, check=False)
             sim.wait(10)
+            # A rebooted simulator can outlive its parent; stop copies of this binary started by this test.
+            subprocess.run(["powershell", "-NoProfile", "-Command",
+                            f"Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -eq '{SITL}' -and "
+                            f"$_.CreationDate -ge [datetime]'{started}' }} | "
+                            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"],
+                           capture_output=True, check=False)
             time.sleep(1)
             shutil.rmtree(work, ignore_errors=True)
 
@@ -102,9 +120,11 @@ class SitlTests(unittest.TestCase):
             start = await call("start_live", {"port": "tcp:127.0.0.1:5772"})
             self.assertTrue(start["online"], start)
 
-            # ---- parameters ----
-            table = await until(lambda: self._complete(call), 90)
+            # ---- parameters: the whole table as one MAVFTP file ----
+            table = await call("list_parameters", {"limit": 1, "wait_complete_s": 90})
+            self.assertTrue(table["complete"], table)
             self.assertGreater(table["expected"], 500)
+            self.assertEqual((await call("get_live_state"))["parameter_source"], "ftp")
             info = await call("describe_parameters", {"names": ["FRAME_CLASS", "CRUISE_SPEED"]})
             frame = info["parameters"][0]
             self.assertEqual(frame["values"]["2"], "Boat")
@@ -129,6 +149,14 @@ class SitlTests(unittest.TestCase):
             self.assertTrue(applied["verified_all"], applied)
             self.assertTrue(Path(applied["backup"]).is_file())
             self.assertAlmostEqual((await call("read_parameter", {"name": "CRUISE_SPEED"}))["value"], 4.2, 5)
+            # Another board's calibration is left alone when importing to a replacement board.
+            other = work / "other-board.param"
+            other.write_text("CRUISE_SPEED,4.2\nCOMPASS_OFS_X,321\nINS_ACCOFFS_X,0.2\n")
+            same_board = await call("apply_parameter_file", {"path": str(other)})
+            self.assertEqual(same_board["to_change"], 2)
+            new_board = await call("apply_parameter_file", {"path": str(other), "exclude_calibration": True})
+            self.assertEqual((new_board["to_change"], new_board["skipped_calibration"]),
+                             (0, ["COMPASS_OFS_X", "INS_ACCOFFS_X"]))
 
             # ---- telemetry rates: this link is the simulator's SERIAL1, MAVLink channel 2 ----
             rates = await call("set_telemetry_rate", {"hz": 5, "message_rates": {"ATTITUDE": 10}, "persist_channel": 2})
@@ -354,21 +382,39 @@ class SitlTests(unittest.TestCase):
             self.assertEqual(len(shown["mission"]), 3)
 
             # ---- compass: onboard calibration starts and reports progress; large-vehicle calibration ----
-            self.assertEqual((await call("compass_calibration", {"action": "start"}))["ack"], "ACCEPTED")
-            await asyncio.sleep(3)
-            progress = await call("compass_calibration", {"action": "status"})
+            cal = await call("compass_calibration", {"action": "start"})
+            self.assertEqual((cal["ack"], cal["started"], cal["progress_stream_2hz"]), ("ACCEPTED", True, "ACCEPTED"), cal)
+            self.assertTrue(cal["compasses"] and {"sensor", "bus", "use", "external"} <= set(cal["compasses"][0]), cal)
+            progress = await call("compass_calibration", {"action": "status", "wait_s": 3})
             self.assertEqual(progress["state"], "running", progress)
+            self.assertLess(progress["compasses"]["0"]["age_s"], 2)  # fresh progress at the requested 2 Hz
+            self.assertIn("motion_dps", progress)
             self.assertEqual((await call("compass_calibration", {"action": "cancel"}))["ack"], "ACCEPTED")
             fixed = await call("compass_calibration", {"action": "fixed_yaw", "yaw_deg": 0})
             self.assertEqual(fixed["ack"], "ACCEPTED", fixed)
             self.assertIn("COMPASS_OFS_X", fixed["offsets_after"])
 
-            # ---- reboot: the TCP link drops, reconnects, and the parameter table resyncs ----
-            self.assertEqual((await call("reboot_autopilot"))["ack"], "ACCEPTED")
-            await asyncio.sleep(6)
-            again = await until(lambda: self._complete(call), 90)
-            self.assertTrue(again["online"])
+            # ---- a parameter that only exists once a script runs: write, reboot, wait, write again ----
+            self.assertTrue((await call("upload_board_file", {"path": "table.lua", "text": LUA_TABLE}))["verified"])
+            later = work / "later.param"
+            later.write_text("CRUISE_SPEED,3.5\nMPT_GAIN,2.5\n")
+            retry = await call("apply_parameter_file", {"path": str(later), "apply": True, "reboot_and_retry": True})
+            self.assertTrue(retry["verified_all"], retry)
+            self.assertEqual([r["written"] for r in retry["rounds"]], [1, 1], retry)
+            self.assertTrue(retry["rounds"][0]["reboot"]["parameters_complete"], retry)  # TCP link dropped and came back
+            self.assertEqual((retry["remaining_changes"], retry["still_not_on_vehicle"]), (0, []))
+            self.assertEqual((await call("read_parameter", {"name": "MPT_GAIN"}))["value"], 2.5)
             self.assertAlmostEqual((await call("read_parameter", {"name": "WP_RADIUS"}))["value"], 2.5, 5)
+
+            # ---- one-step script deployment: upload, reboot, report new parameters and errors ----
+            deployed = await call("deploy_lua_script", {"text": LUA_DEPLOY, "name": "deployed.lua"})
+            self.assertTrue(deployed["upload"]["verified"], deployed)
+            self.assertTrue(deployed["reboot"]["back_online"] and deployed["reboot"]["parameters_complete"], deployed)
+            self.assertEqual(deployed["new_parameters"], {"MPU_ON": 1.0})
+            self.assertEqual(deployed["script_errors"], [])
+            self.assertIn("deployed by mpmcp", deployed["messages_after_reboot"])
+            again = await call("list_parameters", {"limit": 1, "wait_complete_s": 60})
+            self.assertTrue(again["online"])
 
             cursor = {"after": 0}
 

@@ -343,6 +343,32 @@ def read_file(board, path, seconds, limit):
     return data
 
 
+def read_virtual(board, path, seconds, limit=2 * 2**20):
+    """Read one of ArduPilot's generated files (such as @PARAM/param.pck) to end of file. They have no CRC and
+    the size open reports is only an upper bound (the parameter pack comes out shorter); the caller checks
+    the content."""
+    response = open_session(board, OPEN, path.encode())
+    try:
+        size, = struct.unpack("<I", response[:4]) if len(response) >= 4 else (0,)
+        out, end, want = io.BytesIO(), time.monotonic() + seconds, size or limit
+        if not burst(board, out, want, end):
+            while out.tell() < want and time.monotonic() < end:
+                try:
+                    data = board.request(READ, count=min(239, want - out.tell()), offset=out.tell())
+                except RemoteError as exc:
+                    if exc.code == EOF:
+                        break
+                    raise
+                out.write(data)
+                if len(data) < 239:
+                    break
+    finally:
+        close_session(board)
+    if time.monotonic() > end:
+        raise TransferTimeout(f"{seconds} 秒内没有读完 {path}（已读 {out.tell()} 字节）。")
+    return out.getvalue()
+
+
 def write_file(board, path, data, seconds):
     """Create (or truncate) the file, write it block by block, then compare the autopilot's CRC32."""
     end = time.monotonic() + seconds
@@ -413,7 +439,7 @@ def _burst(board, out, size, end):
             if reply == NAK:
                 code = raw[HEADER.size] if n else None
                 if code == EOF:
-                    break
+                    return True  # nothing past here; the caller compares what arrived with the size it expects
                 if not progressed and out.tell() == offset:
                     return False  # firmware without burst support
                 break

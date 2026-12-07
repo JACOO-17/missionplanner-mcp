@@ -56,6 +56,50 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(out["state"], "failed")
         self.assertEqual(out["compasses"]["1"]["report"]["status"], "FAILED_RADIUS")
         self.assertIn("COMPASS_OFFS_MAX", out["advice"])
+        self.assertIn("磁场强度", out["compasses"]["1"]["why"][0])
+        self.assertNotIn("why", out["compasses"]["0"])
+
+    def test_fitness_failure_explained(self):
+        # Seen on a Pixhawk 1 with an external IST8310: 99%, then FAILED with fitness exactly at the limit.
+        report = M.MAVLink_mag_cal_report_message(0, 1, 5, 0, 16.0, 838.7, 210.1, -484.1, .892, .945, .918, 0, 0, 0)
+        out = calibration.mag_summary({0: {"report": calibration.mag_report(report)}}, offsets_max=1800, fit_max=16)
+        why = out["compasses"]["0"]["why"]
+        self.assertEqual(len(why), 1)
+        self.assertIn("拟合误差 16 mGauss 未低于门槛 COMPASS_CAL_FIT=16", why[0])
+
+    def test_progress_advice(self):
+        progress = calibration.mag_progress(M.MAVLink_mag_cal_progress_message(0, 1, 2, 1, 17, [0] * 10, 0, 0, 0))
+        fresh = {0: {"progress": progress, "seen": 99.5, "changed": 80.0}}
+        still = calibration.mag_summary(fresh, now=100, motion_dps=1.2)
+        self.assertIn("几乎没有转动", still["advice"])
+        self.assertEqual(still["compasses"]["0"]["age_s"], 0.5)
+        stuck = calibration.mag_summary(fresh, now=100, motion_dps=90)
+        self.assertIn("20 秒没涨", stuck["advice"])
+        moving = calibration.mag_summary({0: {**fresh[0], "changed": 99}}, now=100, motion_dps=90)
+        self.assertIn("继续缓慢翻转", moving["advice"])
+        stale = calibration.mag_summary({0: {**fresh[0], "seen": 90}}, now=100, motion_dps=90)
+        self.assertIn("10 秒没收到进度消息", stale["advice"])
+
+    def test_compass_devices(self):
+        self.assertEqual(calibration.decode_compass_id(658953),
+                         {"dev_id": 658953, "sensor": "IST8310", "bus": "I2C1", "address": "0x0E"})
+        self.assertEqual(calibration.decode_compass_id(658945)["bus"], "I2C0")
+        params = {"COMPASS_DEV_ID": 658953, "COMPASS_USE": 1, "COMPASS_EXTERNAL": 1, "COMPASS_ORIENT": 0,
+                  "COMPASS_OFS_X": 0, "COMPASS_OFS_Y": 0, "COMPASS_OFS_Z": 0,
+                  "COMPASS_DEV_ID2": 658945, "COMPASS_USE2": 0, "COMPASS_EXTERN2": 0,
+                  "COMPASS_OFS2_X": 3.0, "COMPASS_OFS2_Y": 0, "COMPASS_OFS2_Z": 0, "COMPASS_DEV_ID3": 0}
+        slots = calibration.compass_slots(params)
+        self.assertEqual([(s["id"], s["use"], s["external"], s["calibrated"]) for s in slots],
+                         [(0, True, "外置", False), (1, False, "内置", True)])
+
+    def test_thread_start_failure(self):
+        texts = ["CompassCalibrator: Cannot start compass thread.", "PreArm: Compass calibrated requires reboot"]
+        out = calibration.start_failure(texts, {"SCR_ENABLE": 1, "SCR_HEAP_SIZE": 44032}, 26000)
+        self.assertIn("内存不足", out["reason"])
+        self.assertIn("SCR_ENABLE 设为 0", out["fix"])
+        self.assertIn("44032", out["fix"])
+        self.assertEqual(out["free_memory_bytes"], 26000)
+        self.assertIsNone(calibration.start_failure(["PreArm: Compass not calibrated"], {}, None))
 
 
 if __name__ == "__main__":

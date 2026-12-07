@@ -117,7 +117,8 @@ def overview(path):
             used = msg.current_consumed
     if start is None:
         raise ValueError("tlog 里没有飞控消息。")
-    hops = [missions.haversine(a, b) for a, b in zip(track, track[1:])]
+    params = {**snapshot_values(path), **params}
+    hops =[missions.haversine(a, b) for a, b in zip(track, track[1:])]
     link = {"packets_received": received, "packets_lost": lost,
             "loss_pct": round(100 * lost / (received + lost), 2) if received + lost else None}
     if radio["rssi"]:
@@ -173,8 +174,26 @@ def series(path, names, start_s=None, end_s=None):
     return data, units
 
 
-def parameters(path, search=""):
+def snapshots(path):
+    """Parameter tables the live session read over MAVFTP while recording this tlog (they never pass through
+    it as PARAM_VALUE), oldest first."""
+    path = Path(path)
+    return sorted(path.parent.glob(f"{path.stem}-params-*.param"))
+
+
+def snapshot_values(path, search=""):
+    from .paramfiles import read_param_file
     values = {}
+    for snap in snapshots(path):
+        try:
+            values.update({k: v for k, v in read_param_file(snap)[0].items() if search.upper() in k})
+        except (OSError, ValueError):
+            continue
+    return values
+
+
+def parameters(path, search=""):
+    values = snapshot_values(path, search)
     for _, msg in messages(path):
         if msg.get_type() == "PARAM_VALUE" and search.upper() in msg.param_id:
             values[msg.param_id] = msg.param_value

@@ -1,5 +1,6 @@
 """One MAVLink reader per live session, shared by telemetry, parameter, mission, command and FTP tools."""
 import math
+import os
 import queue
 import struct
 import threading
@@ -8,10 +9,12 @@ from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
+from . import flightlog
 from .flightlog import DIALECT, Board, mavutil, open_link
 from . import calibration
 from . import health
 from . import mission as missions
+from . import paramfiles
 
 M = DIALECT
 TELEMETRY = {"GPS_RAW_INT", "SYS_STATUS", "VFR_HUD", "ATTITUDE", "MISSION_CURRENT", "GLOBAL_POSITION_INT",
@@ -83,7 +86,18 @@ class Live:
         self.listeners = []
         self.stream_hz = None   # set by set_telemetry_rate; None keeps the 2 Hz default (and leaves udpin links alone)
         self.intervals = {}     # message id -> interval in microseconds, re-sent after every reconnect
-        self.magcal = {}        # compass id -> latest MAG_CAL_PROGRESS / MAG_CAL_REPORT
+        self.magcal = {}        # compass id -> latest MAG_CAL_PROGRESS / MAG_CAL_REPORT, when seen and last changed
+        self.magcal_version = 0
+        self.magcal_rates = None  # message id -> interval to restore once a compass calibration ends
+        self.connects = 0       # times the vehicle was (re)found: first heartbeat, link back, or a reboot seen
+        self.reconnects = 0     # serial ports reopened after the USB device went away
+        self.boot_epoch = None     # when the vehicle booted (monotonic seconds), to notice a reboot the link hid
+        self.expect_reboot_until = 0
+        self.param_ftp = os.environ.get("MPMCP_PARAM_FTP", "1") != "0"
+        self.ftp_loading = False  # a MAVFTP parameter download is running; the stream waits for it
+        self.param_source = None
+        self.param_files = 0    # parameter snapshots written next to the tlog
+        self.param_gen = 0      # bumped by every reload, so a stale MAVFTP download is discarded
         self.rccal = None       # RC input ranges while an RC calibration runs
         self.track = deque(maxlen=5000)  # (n, lat, lon) breadcrumbs for the map, one every metre or more
         self.track_total = 0
@@ -153,10 +167,69 @@ class Live:
         self.params.clear()
         self.count = self.gap_cursor = 0
         self.last_index = self.last_request = self.last_list = time.monotonic()
+        self.param_source = "stream"
+        self.param_gen += 1
+        self.ftp_loading = False
         self.link.mav.param_request_list_send(*self.target)
 
+    def load_parameters(self):
+        """Fetch the whole table as one MAVFTP file (@PARAM/param.pck), as Mission Planner does; seconds instead
+        of a minute over USB and far less over a radio. Falls back to the PARAM_VALUE stream. Call with cv held."""
+        if not self.param_ftp:
+            self.refresh()
+            return
+        self.indices.clear()
+        self.params.clear()
+        self.count = self.gap_cursor = 0
+        self.ftp_loading = True
+        self.param_source = "ftp"
+        self.param_gen += 1
+        threading.Thread(target=self.fetch_parameter_file, args=(self.param_gen,), daemon=True).start()
+
+    def fetch_parameter_file(self, generation):
+        try:
+            with self.cv:
+                # on_connect asked for AUTOPILOT_VERSION; its capability bits say whether MAVFTP is there at all.
+                self.cv.wait_for(lambda: "AUTOPILOT_VERSION" in self.samples or self.stop.is_set(), timeout=3)
+                caps = self.samples.get("AUTOPILOT_VERSION", (0, {}))[1].get("capabilities")
+            if not caps or not caps & M.MAV_PROTOCOL_CAPABILITY_FTP:
+                raise ValueError("飞控未声明支持 MAVFTP")
+            with self.ftp("读取参数") as board:
+                data = flightlog.read_virtual(board, "@PARAM/param.pck", 40)
+            table = paramfiles.parse_param_pck(data)
+        except Exception as exc:
+            with self.cv:
+                if self.param_gen == generation and not self.stop.is_set():
+                    self.ftp_loading = False
+                    if self.target is not None:
+                        self.refresh()
+                    self.param_source = f"stream（MAVFTP 读取失败：{exc}）"
+            return
+        with self.cv:
+            if self.param_gen != generation or self.stop.is_set():
+                return
+            self.version += 1
+            for index, (name, value, kind) in enumerate(table["params"]):
+                self.params[name] = (self.version, value, kind)
+                self.indices[index] = name
+            # A short file leaves gaps that maintain() requests one by one.
+            self.count = max(table["total"], len(table["params"]))
+            self.last_index = self.last_request = self.last_list = time.monotonic()
+            self.ftp_loading = False
+            self.param_source = "ftp"
+            values = {name: value for name, value, _ in table["params"]}
+            self.param_files += 1
+            snapshot = self.tlog.with_name(f"{self.tlog.stem}-params-{self.param_files:02d}.param") if self.tlog else None
+            self.cv.notify_all()
+        if snapshot:
+            # The tlog never sees these values as PARAM_VALUE packets; log_parameters reads this file instead.
+            try:
+                paramfiles.write_param_file(snapshot, values, f"parameters read over MAVFTP from {self.port} at {utc_now()}")
+            except OSError:
+                pass
+
     def maintain(self, now):
-        if not self.fresh() or now-self.last_request < 1 or now-self.last_index < 1:
+        if self.ftp_loading or not self.fresh() or now-self.last_request < 1 or now-self.last_index < 1:
             return
         if not self.count:
             if now-self.last_request >= 5:
@@ -182,28 +255,73 @@ class Live:
                 if sent == 10:
                     break
 
+    def serial(self):
+        return not self.port.startswith(("udpin:", "tcp:"))
+
     def run(self):
-        try:
-            while not self.stop.is_set():
+        last_reopen = 0
+        while not self.stop.is_set():
+            try:
                 msg = self.link.recv_match(blocking=True, timeout=.15)
-                with self.cv:
-                    if msg:
-                        self.record(msg)
-                        self.consume(msg)
-                    now = time.monotonic()
-                    self.maintain(now)
-                    if self.logfile and now - self.last_flush > 2:
-                        self.logfile.flush()  # keep the tlog useful if the process is killed
-                        self.last_flush = now
-                    self.cv.notify_all()
-        except Exception as exc:
+            except Exception as exc:
+                if not self.serial():
+                    with self.cv:
+                        self.error = str(exc)
+                        self.cv.notify_all()
+                    return
+                self.recover(f"串口断开：{exc}")
+                last_reopen = time.monotonic()
+                continue
             with self.cv:
-                self.error = str(exc)
+                if msg:
+                    self.record(msg)
+                    self.consume(msg)
+                now = time.monotonic()
+                self.maintain(now)
+                if self.logfile and now - self.last_flush > 2:
+                    self.logfile.flush()  # keep the tlog useful if the process is killed
+                    self.last_flush = now
                 self.cv.notify_all()
+                # A USB autopilot that rebooted can come back under the same COM name while this handle
+                # stays open but silent. Reopen the port while heartbeats are missing.
+                silent = self.serial() and self.hb and now - self.hb > 6 and now - last_reopen > 5
+            if silent:
+                last_reopen = time.monotonic()
+                self.recover("6 秒没有心跳")
+
+    def recover(self, reason):
+        """Reopen a serial port by name: a USB autopilot re-enumerates when it reboots or is re-plugged,
+        and the old handle never hears from it again. Keeps trying until the port is back or stop_live."""
+        with self.cv:
+            self.error = f"{reason}；正在自动重连 {self.port}…"
+            old = self.link
+            self.cv.notify_all()
+        try:
+            old.close()
+        except Exception:
+            pass
+        while not self.stop.is_set():
+            try:
+                link = flightlog.open_serial(self.port, self.baud)
+            except (ValueError, OSError):
+                self.stop.wait(1)
+                continue
+            with self.cv:
+                self.link = link
+                if self.logfile:
+                    link.mav.set_send_callback(self.record)
+                self.target, self.hb, self.error = None, 0, None
+                self.reconnects += 1
+                self.event(6, f"已重新打开 {self.port}（第 {self.reconnects} 次自动重连）", 0, 0)
+                self.cv.notify_all()
+            return
 
     def on_connect(self, src):
         self.target = src
-        self.refresh()
+        self.connects += 1
+        self.boot_epoch = None
+        self.expect_reboot_until = 0
+        self.load_parameters()
         if self.stream_hz or not self.port.startswith("udpin:"):
             for group in STREAMS:
                 self.link.mav.request_data_stream_send(*src, group, self.stream_hz or 2, 1)
@@ -243,10 +361,15 @@ class Live:
                                         "vehicle_type": msg.type})
         elif kind == "STATUSTEXT":
             self.event(msg.severity, msg.text, getattr(msg, "id", 0), getattr(msg, "chunk_seq", 0))
-        elif kind == "MAG_CAL_PROGRESS":
-            self.magcal.setdefault(msg.compass_id, {})["progress"] = calibration.mag_progress(msg)
-        elif kind == "MAG_CAL_REPORT":
-            self.magcal.setdefault(msg.compass_id, {})["report"] = calibration.mag_report(msg)
+        elif kind in ("MAG_CAL_PROGRESS", "MAG_CAL_REPORT"):
+            entry = self.magcal.setdefault(msg.compass_id, {})
+            key, value = (("progress", calibration.mag_progress(msg)) if kind == "MAG_CAL_PROGRESS"
+                          else ("report", calibration.mag_report(msg)))
+            if entry.get(key) != value:
+                entry[key] = value
+                entry["changed"] = now
+                self.magcal_version += 1
+            entry["seen"] = now
         elif kind == "MISSION_ITEM_REACHED":
             self.event(6, f"到达航点 {msg.seq}", 0, 0)
         elif kind == "PARAM_VALUE":
@@ -262,6 +385,17 @@ class Live:
                     self.last_index = now
                 self.indices[msg.param_index] = name
         elif kind in TELEMETRY:
+            boot = getattr(msg, "time_boot_ms", None)
+            if boot is not None:
+                # When the vehicle booted, by this computer's clock. It holds still while the vehicle runs and
+                # jumps forward by about its old uptime when it reboots, even if the link never dropped long
+                # enough to notice (a fast reboot, a radio link). Its parameter table may then have changed.
+                epoch = now - boot / 1000
+                jump = 1.5 if now < self.expect_reboot_until else 4
+                if self.boot_epoch is not None and epoch - self.boot_epoch > jump:
+                    self.samples.clear()
+                    self.on_connect(src)
+                self.boot_epoch = epoch
             if kind == "RC_CHANNELS" and self.rccal is not None:
                 calibration.rc_update(self.rccal, msg)
             elif kind == "GLOBAL_POSITION_INT" and (msg.lat, msg.lon) != (0, 0):
@@ -274,7 +408,7 @@ class Live:
             if kind == "AUTOPILOT_VERSION":
                 v = msg.flight_sw_version
                 data = {"firmware": f"{v >> 24}.{(v >> 16) & 255}.{(v >> 8) & 255}",
-                        "board_version": msg.board_version, "uid": msg.uid}
+                        "board_version": msg.board_version, "uid": msg.uid, "capabilities": msg.capabilities}
             self.samples[kind] = (now, {k: finite(v) for k, v in data.items()})
 
     def event(self, severity, text, message_id, chunk):
@@ -332,7 +466,10 @@ class Live:
             now = time.monotonic()
             out = {"port": self.port, "system": self.target[0] if self.target else None,
                    "online": self.fresh(), "error": self.error, "utc": utc_now(), "summary": self.summary(),
-                   "parameters_received": len(self.indices), "parameters_expected": self.count}
+                   "parameters_received": len(self.indices), "parameters_expected": self.count,
+                   "parameter_source": self.param_source}
+            if self.reconnects:
+                out["serial_reconnects"] = self.reconnects
             if raw:
                 out["telemetry"] = {k: {"age_s": round(now-ts, 2), **v} for k, (ts, v) in self.samples.items()}
             else:
@@ -539,6 +676,8 @@ class Live:
 
     def motor_test(self, motor, throttle_type, value, seconds):
         with self.commands:
+            with self.cv:  # Rover arms for a motor test and disarms a moment after it ends
+                self.cv.wait_for(lambda: not self.armed, timeout=4)
             self.require_disarmed("做电机测试")
             with self.cv:
                 before = self.outputs()
@@ -578,26 +717,107 @@ class Live:
             return out
 
     # ---------- calibration ----------
-    def compass_cal(self, action, mask, autosave):
+    def free_memory(self):
+        """Free heap in bytes from MEMINFO (freemem32 where the firmware sends it), or None."""
+        info = self.samples.get("MEMINFO", (0, {}))[1]
+        return info.get("freemem32") or (info.get("freemem") if info.get("freemem") not in (None, 65535) else None)
+
+    def motion_dps(self):
+        """How fast the board is turning (deg/s) from a recent ATTITUDE, or None."""
+        ts, att = self.samples.get("ATTITUDE", (0, {}))
+        if not att or time.monotonic() - ts > 3:
+            return None
+        rates = [att.get(k) or 0 for k in ("rollspeed", "pitchspeed", "yawspeed")]
+        return math.degrees(math.sqrt(sum(r * r for r in rates)))
+
+    def param_values(self, *prefixes):
+        return {n: v[1] for n, v in self.params.items() if n.startswith(prefixes)}
+
+    def magcal_streams(self, on):
+        """Ask for calibration progress at 2 Hz while a compass calibration runs: over a telemetry radio the
+        autopilot otherwise sends it rarely or not at all. Restores the previous rates afterwards."""
+        ids = (M.MAVLINK_MSG_ID_MAG_CAL_PROGRESS, M.MAVLINK_MSG_ID_MAG_CAL_REPORT)
+        if on:
+            if self.magcal_rates is None:
+                self.magcal_rates = {mid: self.intervals.get(mid) for mid in ids}
+            wanted = {mid: 500000 for mid in ids}
+        elif self.magcal_rates is None:
+            return None
+        else:
+            wanted, self.magcal_rates = {mid: old or 0 for mid, old in self.magcal_rates.items()}, None
+        acks = {}
+        for mid, interval in wanted.items():
+            if interval:
+                self.intervals[mid] = interval
+            else:
+                self.intervals.pop(mid, None)
+            try:
+                acks[mid] = self.command(M.MAV_CMD_SET_MESSAGE_INTERVAL, (mid, interval))
+            except TimeoutError:
+                acks[mid] = "NO_ACK"
+        return acks[ids[0]]
+
+    def compass_cal(self, action, mask, autosave, wait=0):
+        if action == "status":
+            return self.compass_status(wait)
         with self.commands:
             if action == "start":
                 self.require_disarmed("校准罗盘")
                 with self.cv:
                     self.magcal.clear()
+                    self.magcal_version += 1
+                mark = self.event_id
+                rate_ack = self.magcal_streams(True)
                 ack = self.command(M.MAV_CMD_DO_START_MAG_CAL, (mask, 0, int(autosave), 0, 0))
-                return {"ack": ack, "note": "开始采样：把飞控（装在船上就把整船）缓慢绕各个轴翻转，每 10 秒左右用 "
-                                            "action=status 查看进度，直到 100%。船太大无法翻转时用 action=fixed_yaw。"}
-            self.require_link()
-            if action == "status":
+                time.sleep(1.5)  # a thread that could not start says so in a STATUSTEXT right after the ACK
                 with self.cv:
-                    compasses = {k: dict(v) for k, v in self.magcal.items()}
-                    offs_max = self.params.get("COMPASS_OFFS_MAX", (0, None))[1]
-                return calibration.mag_summary(compasses, offs_max)
+                    texts = [e["text"] for e in self.events if e["id"] > mark]
+                    params = self.param_values("COMPASS_", "SCR_")
+                    free = self.free_memory()
+                failure = calibration.start_failure(texts, params, free)
+                slots = calibration.compass_slots(params)
+                out = {"ack": ack, "started": ack == "ACCEPTED" and failure is None, "progress_stream_2hz": rate_ack,
+                       "compasses": [s for s in slots if mask == 0 or mask >> s["id"] & 1]}
+                if failure:
+                    out["start_failed"] = failure
+                    self.magcal_streams(False)
+                elif ack != "ACCEPTED":
+                    out["recent_messages"] = texts[-8:]
+                    self.magcal_streams(False)
+                else:
+                    out["note"] = ("开始采样：把飞控（装在船上就把整船）缓慢绕各个轴翻转。参与校准的是 use 为 true 的罗盘；"
+                                   "外置 GPS 罗盘要和飞控保持装船时的相对方向。用 action=status、wait_s=10 跟进度。"
+                                   "船太大无法翻转时用 action=fixed_yaw。")
+                return out
+            self.require_link()
             command = {"accept": M.MAV_CMD_DO_ACCEPT_MAG_CAL, "cancel": M.MAV_CMD_DO_CANCEL_MAG_CAL}[action]
             out = {"action": action, "ack": self.command(command, (mask,))}
+            self.magcal_streams(False)
             # ArduPilot flags "Compass calibrated requires reboot" once a calibration has started, even if cancelled.
             out["note"] = "重启飞控后才能解锁并使用新偏移。" if action == "accept" else                 "已取消；ArduPilot 开始过校准后会要求重启才能解锁（Compass calibrated requires reboot）。"
             return out
+
+    def compass_status(self, wait=0):
+        """Progress of every compass being calibrated. With wait, return as soon as all have a result, or after
+        wait seconds with the progress so far."""
+        self.require_link()
+
+        def build():
+            now = time.monotonic()
+            params = self.param_values("COMPASS_")
+            devices = {s["id"]: s for s in calibration.compass_slots(params)}
+            compasses = {k: {**v, **({"device": devices[k]} if k in devices else {})} for k, v in self.magcal.items()}
+            return calibration.mag_summary(compasses, params.get("COMPASS_OFFS_MAX"), params.get("COMPASS_CAL_FIT"),
+                                           now, self.motion_dps())
+
+        with self.cv:
+            if wait:
+                self.cv.wait_for(lambda: self.error or build()["state"] in ("success", "failed"), timeout=wait)
+            out = build()
+        if out["state"] in ("success", "failed") and self.magcal_rates is not None:
+            with self.commands:
+                self.magcal_streams(False)
+        return out
 
     def compass_fixed_yaw(self, yaw, mask, lat, lon):
         """Large-vehicle calibration: the autopilot learns offsets from one known true heading and the
@@ -750,11 +970,35 @@ class Live:
                 out["recent_messages"] = self.since(mark)
             return out
 
-    def reboot(self):
+    def reboot(self, wait=0):
+        """Reboot; with wait, also wait until the vehicle is back and its parameter table is complete again."""
         with self.commands:
             self.require_disarmed("重启")
-            return {"ack": self.command(M.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, (1,)),
-                    "note": "飞控重启后会重新上报心跳，参数表将自动重新同步。"}
+            before, mark, started = self.connects, self.event_id, time.monotonic()
+            ack = self.command(M.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN, (1,))
+            if ack == "ACCEPTED":
+                with self.cv:
+                    self.expect_reboot_until = time.monotonic() + 60
+        out = {"ack": ack}
+        if ack != "ACCEPTED" or not wait:
+            out["note"] = ("飞控重启后会重新上报心跳，参数表将自动重新同步"
+                           + ("；USB 串口重新枚举后会自动重连。" if self.serial() else "。"))
+            return out
+        with self.cv:
+            back = self.cv.wait_for(lambda: self.connects > before and self.fresh(), timeout=wait)
+            complete = back and self.cv.wait_for(self.complete, timeout=max(0, wait - (time.monotonic() - started)))
+            out.update(back_online=bool(back), parameters_complete=bool(complete), parameters=len(self.indices),
+                       parameter_source=self.param_source, waited_s=round(time.monotonic() - started, 1))
+            out["messages"] = [e["text"] for e in self.events if e["id"] > mark][-25:]
+        if not back:
+            out["note"] = f"{wait} 秒内飞控没有重新上线；检查供电和连接，get_live_state 可看重连状态。"
+        elif not complete:
+            out["note"] = "飞控已上线，参数表还在同步；稍后用 list_parameters 的 wait_complete_s 等待。"
+        return out
+
+    def wait_parameters(self, seconds):
+        with self.cv:
+            return self.cv.wait_for(self.complete, timeout=seconds)
 
     def generic(self, cmd, params):
         with self.commands:

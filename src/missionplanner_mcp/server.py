@@ -148,19 +148,30 @@ def get_live_messages(after: Annotated[int, Field(ge=0)] = 0,
 # ---------------- parameters ----------------
 @mcp.tool()
 def list_parameters(search: str = "", offset: Annotated[int, Field(ge=0)] = 0,
-                    limit: Annotated[int, Field(ge=1, le=250)] = 100) -> dict:
-    """查询当前飞控的全部参数表，可按名称片段搜索和分页。核对 complete 后再逐页读取。"""
-    return current().table(search, offset, limit)
+                    limit: Annotated[int, Field(ge=1, le=250)] = 100,
+                    wait_complete_s: Annotated[int, Field(ge=0, le=180, description=(
+                        "参数表还没收齐时最多等这么多秒再返回，0 表示立即返回"))] = 0) -> dict:
+    """查询当前飞控的全部参数表，可按名称片段搜索和分页。连接或重启后先给 wait_complete_s（如 60）等参数收齐。
+    参数默认经 MAVFTP 一次读取整张表（数秒），飞控不支持时自动改为逐条同步。"""
+    live = current()
+    if wait_complete_s:
+        live.wait_parameters(wait_complete_s)
+    return live.table(search, offset, limit)
 
 
 @mcp.tool()
-def refresh_parameters() -> dict:
-    """清空本次参数缓存，重新向飞控请求完整列表。"""
+def refresh_parameters(wait_complete_s: Annotated[int, Field(ge=0, le=180)] = 0) -> dict:
+    """清空本次参数缓存，重新向飞控读取完整参数表；wait_complete_s 大于 0 时等到收齐再返回。"""
     live = current()
-    with live.commands, live.cv:
+    with live.cv:
         live.require_link()
-        live.refresh()
-    return {"requested": True}
+        live.load_parameters()
+    out = {"requested": True}
+    if wait_complete_s:
+        out["complete"] = live.wait_parameters(wait_complete_s)
+        with live.cv:
+            out.update(parameters=len(live.indices), parameter_source=live.param_source)
+    return out
 
 
 @mcp.tool()
@@ -249,35 +260,70 @@ def save_parameter_file(path: LocalPath | None = None) -> dict:
     return {"path": str(target), "count": len(values)}
 
 
+ExcludeCalibration = Annotated[bool, Field(description=(
+    "导入到另一块（新）飞控时设为 true：不写加速度计/陀螺仪/罗盘的偏移和比例、温度校准、AHRS_TRIM，"
+    "以及罗盘 USE/EXTERNAL/ORIENT（新板识别罗盘的顺序可能不同）。恢复同一块飞控的备份时保持 false"))]
+
+
 @mcp.tool()
-def compare_parameter_file(path: LocalPath) -> dict:
+def compare_parameter_file(path: LocalPath, exclude_calibration: ExcludeCalibration = False) -> dict:
     """把 .param/.parm 文件与飞控当前参数对比，列出不同的值、飞控上没有的参数和按板卡跳过的参数。"""
     wanted, problems = paramfiles.read_param_file(absolute(path))
-    result = paramfiles.diff(current().snapshot(), wanted)
+    result = paramfiles.diff(current().snapshot(), wanted, exclude_calibration=exclude_calibration)
     return {"file_count": len(wanted), "unreadable_lines": problems[:20], **result}
 
 
 @mcp.tool()
 def apply_parameter_file(path: LocalPath, apply: bool = False, include_board_specific: bool = False,
+                         exclude_calibration: ExcludeCalibration = False,
+                         reboot_and_retry: Annotated[bool, Field(description=(
+                             "写入后若有需重启的参数或飞控上暂时没有的参数（如 SCR_ENABLE=1 后才出现的 SCR_*），"
+                             "自动重启、等参数重新收齐后补写，最多 3 轮，直到没有可补的为止"))] = False,
                          only: Annotated[list[Name], Field(max_length=300)] = []) -> dict:
     """把参数文件写入飞控。默认 apply=false 只预览差异；确认后 apply=true 逐个写入并回读。
-    默认跳过传感器 ID、统计计数等板卡相关参数；only 可限定只写其中某些参数。写入前会自动备份当前参数。
+    默认跳过传感器 ID、统计计数等板卡相关参数；换新飞控时加 exclude_calibration=true，
+    一次写完再加 reboot_and_retry=true。only 可限定只写其中某些参数。写入前会自动备份当前参数。
     """
     live = current()
     wanted, problems = paramfiles.read_param_file(absolute(path))
-    before = live.snapshot()
-    plan = paramfiles.diff(before, wanted, include_board_specific)
-    changes = {c["name"]: c["file"] for c in plan["changed"] if not only or c["name"] in {n.upper() for n in only}}
+    names = {n.upper() for n in only}
+
+    def plan_now():
+        before = live.snapshot()
+        plan = paramfiles.diff(before, wanted, include_board_specific, exclude_calibration)
+        return before, plan, {c["name"]: c["file"] for c in plan["changed"] if not names or c["name"] in names}
+
+    before, plan, changes = plan_now()
     out = {"file_count": len(wanted), "unreadable_lines": problems[:20], "to_change": len(changes), **plan}
     if not apply or not changes:
         out["applied"] = False
         return out
     backup = DATA / "params" / f"backup-before-apply-{stamp()}.param"
     paramfiles.write_param_file(backup, before, f"automatic backup before applying {path}")
-    results = annotate(live.parameters(changes))
-    out.update(applied=True, backup=str(backup), verified_all=all(r.get("verified") for r in results),
-               failed=[r for r in results if not r.get("verified")],
-               reboot_required=sorted(r["name"] for r in results if r.get("reboot_required")))
+    rounds, failed = [], []
+    for n in range(1, 4):
+        results = annotate(live.parameters(changes))
+        failed += [r for r in results if not r.get("verified")]
+        step = {"round": n, "written": len(results), "verified": sum(1 for r in results if r.get("verified")),
+                "reboot_required": sorted(r["name"] for r in results if r.get("reboot_required")),
+                "not_on_vehicle": len(plan["not_on_vehicle"])}
+        rounds.append(step)
+        # Reboot after the first round if anything is missing (enabling a feature adds its parameters at boot),
+        # and after any round that wrote a parameter that only takes effect on reboot.
+        if not reboot_and_retry or n == 3 or not (step["reboot_required"] or n == 1 and plan["not_on_vehicle"]):
+            break
+        step["reboot"] = {k: v for k, v in live.reboot(wait=120).items() if k != "messages"}
+        if not step["reboot"].get("parameters_complete"):
+            break
+        _, plan, changes = plan_now()
+        if not changes:
+            break
+    last = rounds[-1]
+    out.update(applied=True, backup=str(backup), verified_all=not failed, failed=failed,
+               reboot_required=[] if "reboot" in last else last["reboot_required"])
+    if reboot_and_retry:
+        _, final, pending = plan_now()
+        out.update(rounds=rounds, remaining_changes=len(pending), still_not_on_vehicle=final["not_on_vehicle"])
     return out
 
 
@@ -330,9 +376,10 @@ def arm_disarm(arm: bool, force: bool = False) -> dict:
 
 
 @mcp.tool()
-def reboot_autopilot() -> dict:
-    """重启飞控（须已上锁）。修改 reboot_required 参数后使用。"""
-    return current().reboot()
+def reboot_autopilot(wait_s: Annotated[int, Field(ge=0, le=180, description=(
+        "大于 0 时等飞控重新上线、参数表重新收齐再返回（USB 串口会自动重连），并附带重启后的飞控消息"))] = 0) -> dict:
+    """重启飞控（须已上锁）。修改 reboot_required 参数后使用；给 wait_s（如 90）一步等到重启完成。"""
+    return current().reboot(wait_s)
 
 
 @mcp.tool()
@@ -386,9 +433,14 @@ def compass_calibration(action: Literal["start", "status", "accept", "cancel", "
                         autosave: bool = True,
                         yaw_deg: Annotated[float | None, Field(ge=0, lt=360, description="fixed_yaw 用：船头真实航向（相对真北）")] = None,
                         lat: Annotated[float | None, Field(ge=-90, le=90)] = None,
-                        lon: Annotated[float | None, Field(ge=-180, le=180)] = None) -> dict:
-    """罗盘校准（须上锁）。机载校准：action=start 后把飞控或整船绕各轴缓慢翻转，status 查看进度和结果
-    （fitness 越小越好），autosave=false 时成功后用 accept 保存，cancel 放弃。
+                        lon: Annotated[float | None, Field(ge=-180, le=180)] = None,
+                        wait_s: Annotated[int, Field(ge=0, le=60, description=(
+                            "status 用：最多等这么多秒，校准出结果就立即返回"))] = 0) -> dict:
+    """罗盘校准（须上锁）。机载校准：action=start 后把飞控或整船绕各轴缓慢翻转，status（可带 wait_s）查看进度和结果。
+    start 自动请求 2 Hz 进度（数传链路也能看到实时进度），列出参与校准的罗盘（型号、总线、内置/外置），
+    并识别飞控内存不足开不了校准线程的情况；status 给出数据新鲜度、飞控转动速度、进度停滞提示，
+    失败时在 why 中说明原因（拟合误差超门槛、方向不符、磁场强度不符、偏移过大）。
+    autosave=false 时成功后用 accept 保存，cancel 放弃。
     船太大无法翻转时用 fixed_yaw（Mission Planner 的 Large Vehicle MagCal）：船头对准已知真航向静止，给 yaw_deg，
     飞控按当地地磁模型一次算出偏移；需要 GPS 定位，或给 lat/lon。两种方式完成后都要重启飞控。"""
     live = current()
@@ -398,7 +450,7 @@ def compass_calibration(action: Literal["start", "status", "accept", "cancel", "
         if (lat is None) != (lon is None):
             raise ValueError("lat 和 lon 要同时给。")
         return live.compass_fixed_yaw(yaw_deg, compass_mask, lat or 0, lon or 0)
-    return live.compass_cal(action, compass_mask, autosave)
+    return live.compass_cal(action, compass_mask, autosave, wait_s)
 
 
 @mcp.tool()
@@ -716,6 +768,77 @@ def upload_board_file(path: RemotePath, local_path: LocalPath | None = None,
             enabled = session.params.get("SCR_ENABLE", (0, None))[1]
         if not enabled:
             out["note"] = "SCR_ENABLE 当前不是 1，脚本不会运行。设为 1 并重启飞控后生效。"
+    return out
+
+
+LOW_MEMORY = 40 * 1024  # below this, on F4 boards, tasks that start a thread later (compass calibration) can fail
+SCRIPT_WORDS = ("lua", "script")
+
+
+@mcp.tool()
+def deploy_lua_script(local_path: LocalPath | None = None,
+                      text: Annotated[str | None, Field(max_length=200000)] = None,
+                      name: Annotated[str | None, Field(pattern=r"^[A-Za-z0-9_.\-]{1,60}\.lua$", description=(
+                          "飞控上的脚本文件名；给 local_path 时默认用本机文件名"))] = None,
+                      enable_scripting: bool = True,
+                      wait_s: Annotated[int, Field(ge=20, le=180)] = 90) -> dict:
+    """一步部署 Lua 脚本（须上锁，走实时连接）：需要时把 SCR_ENABLE 设为 1，确保 scripts 目录存在，上传并按飞控端
+    CRC32 校验，重启飞控并等参数重新收齐，然后报告脚本报错、重启后的飞控消息、脚本新增的参数（如 param:add_table
+    建的参数，可在全部参数表里修改）和飞控剩余内存。内存紧张时提醒罗盘校准可能开不了线程。"""
+    live = current()
+    if (local_path is None) == (text is None):
+        raise ValueError("local_path 和 text 二选一。")
+    data = absolute(local_path).read_bytes() if local_path else text.encode("utf-8")
+    filename = name or (Path(local_path).name if local_path else None)
+    if not filename or not filename.lower().endswith(".lua"):
+        raise ValueError("给 text 时请用 name 指定脚本文件名，如 rudder.lua。")
+    flightlog.remote_path(filename)
+    with live.cv:
+        before = set(live.params) if live.complete() else None
+    out = {}
+    if not live.parameter("SCR_ENABLE")["value"]:
+        if not enable_scripting:
+            raise ValueError("SCR_ENABLE 为 0，脚本不会运行；去掉 enable_scripting=false 让本工具打开它。")
+        out["scr_enable"] = live.parameter("SCR_ENABLE", 1)
+    with board_for(None, 57600, "写入飞控文件") as board:
+        folder = flightlog.find_dir(board, flightlog.SCRIPT_DIRS)
+        if folder is None:
+            # A Pixhawk SD card has /APM; SITL keeps scripts in its working directory.
+            candidate = flightlog.SCRIPT_DIRS[0] if flightlog.find_dir(board, ("/APM",)) else flightlog.SCRIPT_DIRS[1]
+            try:
+                flightlog.make_dir(board, candidate)
+            except flightlog.RemoteError as exc:
+                raise ValueError(f"飞控上没有 scripts 目录且无法创建（{exc}），请确认已插 SD 卡。") from exc
+            folder = out["created_dir"] = candidate
+        remote = f"{folder}/{filename}"
+        written = flightlog.write_file(board, remote, data, 60)
+    out["upload"] = {"remote": remote, "bytes": len(data), **written}
+    if not written["verified"]:
+        out["note"] = "飞控上的文件与本机内容校验不一致，没有重启；请重试。"
+        return out
+    mark = live.event_id
+    out["reboot"] = {k: v for k, v in live.reboot(wait_s).items() if k != "messages"}
+    time.sleep(2)  # MEMINFO and late script output after the parameter table is in
+    with live.cv:
+        events = [e for e in live.events if e["id"] > mark]
+        free = live.free_memory()
+        after = {n: live.params[n][1] for n in live.indices.values()} if live.complete() else None
+    stem = Path(filename).stem.lower()
+    out["script_errors"] = [e["text"] for e in events if e["severity"] <= 3
+                            and any(w in e["text"].lower() for w in (*SCRIPT_WORDS, stem))]
+    out["messages_after_reboot"] = [e["text"] for e in events][-25:]
+    if before is not None and after is not None:
+        out["new_parameters"] = {n: after[n] for n in sorted(set(after) - before)}
+    out["free_memory_bytes"] = free
+    notes = []
+    if out["script_errors"]:
+        notes.append("脚本报错，见 script_errors。")
+    if not out["reboot"].get("parameters_complete"):
+        notes.append("重启后参数还没收齐，新增参数稍后用 list_parameters 查看。")
+    if free is not None and free < LOW_MEMORY:
+        notes.append(f"飞控剩余内存约 {free // 1024} KB：需要临时开线程的功能（如罗盘校准）可能启动失败，"
+                     "届时先 SCR_ENABLE=0 重启再做，或调小 SCR_HEAP_SIZE。")
+    out["note"] = " ".join(notes) or "脚本已部署，未发现脚本报错。"
     return out
 
 
